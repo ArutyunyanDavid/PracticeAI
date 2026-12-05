@@ -320,5 +320,46 @@
         "directionAboveExercise": "Practice slowly and focus on accurate movements between white and black keys."
       }
     }
-  ]
+  ],
+  "additionalExercises": {
+    "scoreFilename": "Czerny_etude_49.mscz",
+    "methods": [
+      {
+        "id": "octave-broken-octaves",
+        "exerciseNumber": 8,
+        "title": "Broken Octaves",
+        "instructions": [
+          "Breaking each octave develops accuracy when moving between its two keys.",
+          "Play each pair lower then upper, then reverse the order on the second pass."
+        ],
+        "applicability": "Use a detected octave passage.",
+        "hands": { "oneHand": "write-only-the-affected-hand", "bothHands": "generate-a-separate-sequence-for-each-affected-hand" },
+        "notation": { "passes": ["Lower then upper", "Upper then lower"] }
+      },
+      {
+        "id": "octave-sustained-finger-and-repeated-notes",
+        "exerciseNumber": 9,
+        "title": "Sustained Finger and Repeated Notes",
+        "instructions": [
+          "Holding one key while repeating the other develops independent finger release.",
+          "Use a comfortable octave only and release between passes or whenever you feel discomfort."
+        ],
+        "applicability": "Use the first adjacent repetition of the same octave in one hand, with no intervening rest. Omit this exercise when the student reports discomfort.",
+        "hands": { "oneHand": "write-only-the-affected-hand", "bothHands": "generate-a-separate-sequence-for-each-affected-hand" },
+        "notation": { "passes": ["Hold the upper note", "Hold the lower note"], "repeatedEighths": 4 }
+      },
+      {
+        "id": "octave-legato-and-staccato",
+        "exerciseNumber": 10,
+        "title": "Legato and Staccato Octaves",
+        "instructions": [
+          "Contrasting a connected outer voice with detached octaves develops control of articulation.",
+          "Shape the outer line smoothly, then play the same octaves with a light release."
+        ],
+        "applicability": "Use a detected octave passage. Shape the upper line in the right hand or the lower line in the left hand.",
+        "hands": { "oneHand": "write-only-the-affected-hand", "bothHands": "generate-a-separate-sequence-for-each-affected-hand" },
+        "notation": { "passes": ["Connect the outer voice", "Light detached octaves"] }
+      }
+    ]
+  }
 }

@@ -48,8 +48,9 @@ export interface MeasureAnalysis {
   measure: SelectedMeasure;
   measures: MeasureSelection;
   analysis: string;
-  exercises: [PracticeExercise, PracticeExercise];
+  exercises: ExerciseSet['exercises'];
   exerciseSets: ExerciseSet[];
+  hasMoreExercises: boolean;
   model: string;
   reasoningEffort: 'medium';
   generatedAt: string;
@@ -58,7 +59,7 @@ export interface MeasureAnalysis {
 export interface ExerciseSet {
   id: string;
   generatedAt: string;
-  exercises: [PracticeExercise, PracticeExercise];
+  exercises: [PracticeExercise] | [PracticeExercise, PracticeExercise];
 }
 
 export interface AnalysisResponse {

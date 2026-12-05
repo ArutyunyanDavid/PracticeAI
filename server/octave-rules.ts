@@ -22,6 +22,8 @@ export const OCTAVE_METHOD_IDS = [
 
 const OctavePatternSchema = z.enum(OCTAVE_PATTERN_IDS);
 const OctaveMethodIdSchema = z.enum(OCTAVE_METHOD_IDS);
+const additionalIds = ['octave-broken-octaves', 'octave-sustained-finger-and-repeated-notes', 'octave-legato-and-staccato'] as const;
+export type AdditionalOctaveMethodId = typeof additionalIds[number];
 
 function isShortInstructionSentence(value: string): boolean {
   const normalized = value.replace(/\s+/g, ' ').trim();
@@ -397,6 +399,18 @@ const OctavePracticeRulesSchema = z.object({
     continuationDirection: z.string().trim().min(2).max(40),
   }).strict(),
   methods: z.array(OctaveMethodSchema).length(OCTAVE_METHOD_IDS.length),
+  additionalExercises: z.object({
+    scoreFilename: z.literal('Czerny_etude_49.mscz'),
+    methods: z.array(z.object({
+      id: z.enum(additionalIds), exerciseNumber: z.number().int(), title: z.string().min(1),
+      instructions: InstructionPairSchema, applicability: z.string().min(1), hands: SeparateHandsSchema,
+      notation: z.object({
+        passes: z.tuple([z.string().min(1), z.string().min(1)]), repeatedEighths: z.literal(4).optional(),
+      }).strict(),
+    }).strict()).length(additionalIds.length).refine(methods => methods.every((method, i) =>
+      method.id === additionalIds[i] && method.exerciseNumber === 8 + i
+      && (method.notation.repeatedEighths !== undefined) === (method.id === 'octave-sustained-finger-and-repeated-notes'))),
+  }).strict(),
 }).strict().superRefine((rules, context) => {
   const methodsById = new Map(rules.methods.map((method) => [method.id, method]));
   if (
@@ -425,9 +439,9 @@ const OctavePracticeRulesSchema = z.object({
 });
 
 export type OctavePattern = z.infer<typeof OctavePatternSchema>;
-export type OctaveMethodId = z.infer<typeof OctaveMethodIdSchema>;
-export type OctavePracticeMethod = z.infer<typeof OctaveMethodSchema>;
+export type OctaveMethodId = z.infer<typeof OctaveMethodIdSchema> | AdditionalOctaveMethodId;
 export type OctavePracticeRules = z.infer<typeof OctavePracticeRulesSchema>;
+export type OctavePracticeMethod = z.infer<typeof OctaveMethodSchema> | OctavePracticeRules['additionalExercises']['methods'][number];
 export type OctaveMethodPair = readonly [OctaveMethodId, OctaveMethodId];
 
 const RULES_URL = new URL('../Practice_Rules/czerny-etude-49-practice-rules.json', import.meta.url);
@@ -463,9 +477,10 @@ export function eligibleOctaveMethodIds(
   pattern: OctavePattern,
   attackCount: number,
   hasChromaticKeyMotion = false,
+  additional: readonly AdditionalOctaveMethodId[] = [],
 ): readonly OctaveMethodId[] {
   if (!Number.isInteger(attackCount) || attackCount < 1) return [];
-  return OCTAVE_RULES.methods.flatMap((method) => {
+  const shared = OCTAVE_RULES.methods.flatMap((method) => {
     const { applicability } = method;
     const patterns: readonly OctavePattern[] = applicability.patterns;
     const excludedPatterns: readonly OctavePattern[] = 'excludePatterns' in applicability
@@ -479,6 +494,7 @@ export function eligibleOctaveMethodIds(
       ? [method.id]
       : [];
   });
+  return [...shared, ...additional];
 }
 
 function availablePairs(methodIds: readonly OctaveMethodId[]): OctaveMethodPair[] {
@@ -518,8 +534,9 @@ export function selectOctaveMethodPair(
   pattern: OctavePattern,
   attackCount: number,
   hasChromaticKeyMotion = false,
+  additional: readonly AdditionalOctaveMethodId[] = [],
 ): OctaveMethodPair | null {
-  const eligibleMethods = eligibleOctaveMethodIds(pattern, attackCount, hasChromaticKeyMotion);
+  const eligibleMethods = eligibleOctaveMethodIds(pattern, attackCount, hasChromaticKeyMotion, additional);
   const pairs = availablePairs(eligibleMethods);
   if (pairs.length === 0) return null;
 
@@ -541,7 +558,8 @@ export function selectOctaveMethodPair(
 }
 
 export function getOctaveMethod(methodId: OctaveMethodId): Readonly<OctavePracticeMethod> {
-  const method = OCTAVE_RULES.methods.find((candidate) => candidate.id === methodId);
+  const method = OCTAVE_RULES.methods.find((candidate) => candidate.id === methodId)
+    ?? OCTAVE_RULES.additionalExercises.methods.find(candidate => candidate.id === methodId);
   if (!method) throw new Error(`The octave practice rules are missing method ${methodId}.`);
   return method;
 }
@@ -564,8 +582,9 @@ export function octaveSelectionPromptSummary(
   attackCount: number,
   selectedMethods: OctaveMethodPair,
   hasChromaticKeyMotion = false,
+  additional: readonly AdditionalOctaveMethodId[] = [],
 ): Record<string, unknown> | null {
-  const eligibleMethods = eligibleOctaveMethodIds(pattern, attackCount, hasChromaticKeyMotion);
+  const eligibleMethods = eligibleOctaveMethodIds(pattern, attackCount, hasChromaticKeyMotion, additional);
   if (
     selectedMethods[0] === selectedMethods[1]
     || selectedMethods.some((methodId) => !eligibleMethods.includes(methodId))

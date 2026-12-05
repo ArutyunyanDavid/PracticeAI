@@ -20,6 +20,12 @@ export function suitableForDifficulty(exercise: GeneratedPracticeExercise, diffi
     || !/high lift|higher than usual|as fast (?:and correctly |and accurately )?as possible/i.test(exercise.title + exercise.musicXml);
 }
 
+export function usesPredefinedExercises(filename: string): boolean {
+  return /^czerny_etude_(?:1|49|50)\.mscz$/i.test(filename);
+}
+
+export type ExerciseBatch = [GeneratedPracticeExercise] | GeneratedMeasureAnalysis['exercises'];
+
 interface RuleCandidate {
   id: string;
   methodId: string;
@@ -42,12 +48,21 @@ export const AIRuleExerciseChoiceSchema = z.object({
   }).strict()).length(2),
 }).strict();
 
+const singleRuleExerciseSchema = AIRuleExerciseChoiceSchema.extend({
+  exercises: z.array(AIRuleExerciseChoiceSchema.shape.exercises.element).length(1),
+});
+
+export function ruleChoiceSchema(choice: RuleExerciseChoice) {
+  return choice.candidates.length === 1 ? singleRuleExerciseSchema : AIRuleExerciseChoiceSchema;
+}
+
 /** Personalization selects existing rule methods; it never rewrites their MusicXML. */
 export function ruleExerciseChoice(
   input: AnalysisInput,
   previous?: { used: UsedExercise[]; passageId?: string },
 ): RuleExerciseChoice | null {
-  if (!input.difficulty) return null;
+  const predefinedOnly = usesPredefinedExercises(input.scoreFilename);
+  if (!input.difficulty && !(predefinedOnly && previous)) return null;
   let choice: RuleExerciseChoice;
   if (input.czerny1Practice) {
     const context = input.czerny1Practice;
@@ -86,20 +101,19 @@ export function ruleExerciseChoice(
     return null;
   }
   const used = previous?.used ?? [];
+  const seen = [...used];
   choice.candidates = choice.candidates.filter(candidate => {
     if (used.some(earlier => earlier.methodId === candidate.methodId)) return false;
     // High lifts and maximum-speed drills are unsuitable when discomfort is reported.
     if (!suitableForDifficulty(candidate.exercise, input.difficulty)) return false;
-    return choice.techniqueId === 'czerny1'
-      || !used.some(earlier => similarExercises(rememberExercise(candidate.exercise, candidate.methodId), earlier));
+    if (!previous || choice.techniqueId === 'czerny1') return true;
+    const pattern = rememberExercise(candidate.exercise, candidate.methodId);
+    if (seen.some(earlier => similarExercises(pattern, earlier))) return false;
+    // Equivalent preset scores also count as one remaining exercise.
+    if (predefinedOnly) seen.push(pattern);
+    return true;
   });
-  if (choice.candidates.length < 2) {
-    if (choice.techniqueId === 'czerny1') {
-      throw new AppError(422, 'PRACTICE_METHODS_EXHAUSTED', 'Fewer than two unused exercises remain for this difficulty. Select another scale passage to continue.');
-    }
-    return null; // Existing octave/No. 50 continuation supports fresh rule-based variations.
-  }
-  return choice;
+  return predefinedOnly || choice.candidates.length >= 2 ? choice : null;
 }
 
 /** Describe the generated score, including fingerings and held voices, without engraving markup. */
@@ -133,22 +147,22 @@ export function ruleChoicePrompt(choice: RuleExerciseChoice) {
 }
 
 export function materializeRuleChoice(raw: unknown, choice: RuleExerciseChoice) {
-  const parsed = AIRuleExerciseChoiceSchema.safeParse(raw);
+  const parsed = ruleChoiceSchema(choice).safeParse(raw);
   if (!parsed.success) throw new AppError(502, 'OPENAI_INVALID_RESPONSE', 'The personalized exercises were incomplete. Please try again.');
   const ids = parsed.data.exercises.map(exercise => exercise.candidateId);
   const selected = ids.map(id => choice.candidates.find(candidate => candidate.id === id));
-  if (new Set(ids).size !== 2 || selected.some(candidate => !candidate)
+  if (new Set(ids).size !== ids.length || selected.some(candidate => !candidate)
     || choice.requiredCandidateIds.some((id, index) => ids[index] !== id)
-    || (choice.techniqueId === 'czerny50' && selected[0]?.passageId !== selected[1]?.passageId)) {
+    || (choice.techniqueId === 'czerny50' && selected.some(candidate => candidate?.passageId !== selected[0]?.passageId))) {
     throw new AppError(502, 'OPENAI_INVALID_RESPONSE', 'The selected exercises did not follow the practice rules. Please try again.');
   }
   const candidates = selected as RuleCandidate[];
-  const generated: GeneratedMeasureAnalysis = {
+  const generated = {
     analysis: parsed.data.analysis,
     exercises: candidates.map((candidate, index) => ({
       ...candidate.exercise,
       explanationSentences: parsed.data.exercises[index].explanationSentences as [string, string],
-    })) as GeneratedMeasureAnalysis['exercises'],
+    })) as ExerciseBatch,
   };
   return { generated, methodIds: candidates.map(candidate => candidate.methodId), passageId: candidates[0].passageId };
 }

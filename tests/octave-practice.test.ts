@@ -383,6 +383,111 @@ describe('chromatic octave exercise seven', () => {
   });
 });
 
+describe('additional No. 49 octave methods', () => {
+  const study = { scoreFilename: 'Czerny_etude_49.mscz' };
+  const broken = 'octave-broken-octaves';
+  const held = 'octave-sustained-finger-and-repeated-notes';
+  const detached = 'octave-legato-and-staccato';
+  const attacks: AttackSpec[] = [
+    { lower: { step: 'B', alter: -1, octave: 3 } }, { lower: { step: 'C', octave: 4 } },
+    { lower: { step: 'D', octave: 4 } },
+  ];
+
+  it.each(['right', 'left'] as const)('breaks every %s octave in both orders and slurs only its outer voice', hand => {
+    const xml = octaveScore(hand === 'right' ? attacks : [], hand === 'left' ? attacks : [], -1).replace('<beats>4</beats>', '<beats>2</beats>');
+    const m = extractMeasureForAnalysis(xml, 0);
+    const context = contextWithMethods(detectOctavePassage(m, study), broken, detached);
+    expectEligibleDistinctPair(context);
+    expect(octavePracticePromptSummary(context).trustedTeachingReference).toMatchObject({ methods: [{ id: broken }, { id: detached }] });
+    const pair = generateOctavePracticeExercises(m, context);
+    expectSafeExercises(pair);
+    const [split, articulation] = pair.map(exercise => exercise.musicXml);
+    expect(musicXmlMeasureCount(split)).toBe(4);
+    expect(musicXmlMeasureCount(articulation)).toBe(2);
+    for (const score of [split, articulation]) {
+      expect(score).toContain('<fifths>-1</fifths>');
+      expect(score).toContain('<beats>2</beats><beat-type>4</beat-type>');
+    }
+    for (const pass of [0, 1]) {
+      const singleNotes = [2 * pass, 2 * pass + 1].flatMap(bar => noteEvents(split, bar)).filter(n => n.pitch);
+      expect(singleNotes.every(n => !n.chord && n.type === 'eighth')).toBe(true);
+      const chords = noteEvents(articulation, pass).filter(n => n.pitch);
+      expect(chords).toHaveLength(6);
+      attacks.forEach(({ lower }, i) => {
+        const pitches = [lower, { ...lower, octave: lower.octave + 1 }];
+        const fingers = hand === 'right' ? ['1', lower.alter ? '4' : '5'] : [lower.alter ? '4' : '5', '1'];
+        for (const j of [0, 1]) {
+          const single = singleNotes[2 * i + j], chord = chords[2 * i + j];
+          expect(eventPitch(single)).toMatchObject(pitches[pass ? 1 - j : j]);
+          expect(eventFingering(single)).toBe(fingers[pass ? 1 - j : j]);
+          expect(eventPitch(chord)).toMatchObject(pitches[j]);
+          expect(eventFingering(chord)).toBe(fingers[j]);
+          expect(Boolean(chord.chord)).toBe(j === 1);
+          expect(eventArticulation(chord)).toBe(pass && j === 0 ? 'staccato' : null);
+          if (!pass && j === (hand === 'right' ? 1 : 0) && i !== 1) {
+            expect(chord.slurs).toMatchObject([{ attributes: { type: i === 0 ? 'start' : 'stop' } }]);
+          } else expect(chord.slurs).toBeUndefined();
+        }
+      });
+    }
+  });
+
+  it('holds a single note across a barline while the other voice repeats, then reverses the roles', () => {
+    const repeated = [attacks[0], attacks[0], attacks[1]];
+    const m = extractMeasureForAnalysis(octaveScore(attacks, repeated, -1).replace('<beats>4</beats>', '<beats>1</beats>'), 0);
+    const context = detectOctavePassage(m, study)!;
+    const exercise = generateOctavePracticeExercise(held, m, context);
+    expect(exercise.title).toContain('Left Hand');
+    const xml = exercise.musicXml;
+    validateExerciseRhythm(xml);
+    expect(musicXmlMeasureCount(xml)).toBe(4);
+    for (const bar of [0, 1, 2, 3]) {
+      const notes = noteEvents(xml, bar);
+      const moving = notes.filter(note => note.voice === '1');
+      const sustained = notes.filter(note => note.voice === '2');
+      expect(moving.map(n => n.onsetQuarterNotes)).toEqual([0, 0.5]);
+      expect(sustained).toHaveLength(1);
+      expect(sustained[0]).toMatchObject({ onsetQuarterNotes: 0, durationQuarterNotes: 1, pitch: { step: 'B', alter: -1, octave: bar < 2 ? 4 : 3 } });
+      expect(sustained[0].ties).toEqual(expect.arrayContaining([expect.objectContaining({ attributes: { type: bar % 2 ? 'stop' : 'start' } })]));
+      expect(eventFingering(sustained[0])).toBe(bar < 2 ? '1' : '4');
+      for (const note of moving) {
+        expect(eventPitch(note)).toMatchObject({ step: 'B', alter: -1, octave: bar < 2 ? 3 : 4 });
+        expect(eventFingering(note)).toBe(bar < 2 ? '4' : '1');
+        expect(note.ties).toBeUndefined();
+      }
+    }
+  });
+
+  it('requires a stationary repetition with no gap and omits the hold when discomfort is reported', () => {
+    const rep = octaveScore([attacks[0], attacks[0]]);
+    const m = extractMeasureForAnalysis(rep, 0);
+    expect(eligibleOctaveMethods(detectOctavePassage(m, study)!)).toContain(held);
+    for (const difficulty of [{ kind: 'tension' }, { kind: 'other', details: 'My thumb hurts.' }] as const) {
+      const context = detectOctavePassage(m, { ...study, difficulty })!;
+      expect(eligibleOctaveMethods(context)).not.toContain(held);
+      expect(() => generateOctavePracticeExercise(held, m, context)).toThrow();
+    }
+    const gapped = extractMeasureForAnalysis(rep.replace('</note><note><pitch>', '</note><forward><duration>4</duration></forward><note><pitch>'), 0);
+    for (const measure of [gapped, extractMeasureForAnalysis(octaveScore(attacks), 0)]) {
+      expect(eligibleOctaveMethods(detectOctavePassage(measure, study)!)).not.toContain(held);
+    }
+  });
+
+  it('adds exactly three study-specific methods while keeping other octave pools unchanged', () => {
+    const m = extractMeasureForAnalysis(octaveScore([attacks[0], attacks[0], attacks[1]]), 0);
+    const shared = detectOctavePassage(m)!;
+    const context = detectOctavePassage(m, study)!;
+    const rules = getOctavePracticeRules();
+    expect([...rules.methods, ...rules.additionalExercises.methods].map(m => m.exerciseNumber)).toEqual([1,2,3,4,5,6,7,8,9,10]);
+    expect(context.pattern).toBe(shared.pattern);
+    expect(context.sequences).toEqual(shared.sequences);
+    expect(eligibleOctaveMethods(context)).toEqual([...eligibleOctaveMethods(shared), broken, held, detached]);
+    for (const scoreFilename of ['Czerny_etude_50.mscz', 'Other.musicxml']) {
+      expect(eligibleOctaveMethods(detectOctavePassage(m, { scoreFilename })!)).toEqual(eligibleOctaveMethods(shared));
+    }
+  });
+});
+
 describe('octave passage detection and generation', () => {
   it('treats a two-position stepwise passage as scale-like for exercise four', () => {
     const measure = extractMeasureForAnalysis(octaveScore(pitches(['C', 'D'], 5)), 0);

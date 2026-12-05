@@ -1,5 +1,5 @@
-import { AIRuleExerciseChoiceSchema, ruleExerciseChoice, ruleChoicePrompt, materializeRuleChoice, suitableForDifficulty, generatedExerciseNotation } from './personalized-practice.js';
-import type { RuleExerciseChoice } from './personalized-practice.js';
+import { ruleChoiceSchema, ruleExerciseChoice, ruleChoicePrompt, materializeRuleChoice, suitableForDifficulty, generatedExerciseNotation, usesPredefinedExercises } from './personalized-practice.js';
+import type { ExerciseBatch, RuleExerciseChoice } from './personalized-practice.js';
 import { difficultyInstructions, parseStudentDifficulty, reportsDiscomfort, validateComfortableAdvice } from './student-difficulty.js';
 import type { StudentDifficulty } from './student-difficulty.js';
 import { ExerciseExplanationsSchema } from './exercise-musicxml.js';
@@ -42,13 +42,10 @@ import {
   AICzerny50AnalysisSchema,
   czerny50PracticePromptSummary,
   detectCzerny50Passage,
-  generateCzerny50PracticeExercise,
-  eligibleCzerny50Methods,
   materializeCzerny50PracticeAnalysis,
 } from './czerny50-practice.js';
 import type { Czerny50PracticeContext } from './czerny50-practice.js';
 import { getOctaveMethod } from './octave-rules.js';
-import { isCzerny50AdditionalMethod, getCzerny50PracticeRules } from './czerny50-rules.js';
 
 const CONNECTION_TIMEOUT_MS = 90_000;
 const ANALYSIS_TIMEOUT_MS = 600_000;
@@ -70,13 +67,16 @@ const CONNECTION_FAILURE_CODES = new Set([
 export interface GeneratedExerciseSet {
   id: string;
   generatedAt: string;
-  exercises: GeneratedMeasureAnalysis['exercises'];
+  exercises: ExerciseBatch;
 }
 
-export type MeasureAnalysisOutput = GeneratedMeasureAnalysis & {
+export interface MeasureAnalysisOutput {
+  analysis: string;
+  exercises: ExerciseBatch;
   analysisId: string;
   exerciseSets: GeneratedExerciseSet[];
-};
+  hasMoreExercises: boolean;
+}
 
 interface AnalysisHistory {
   fingerprint: string;
@@ -84,6 +84,7 @@ interface AnalysisHistory {
   used: UsedExercise[];
   techniqueId: string;
   passageId?: string;
+  remainingChoice?: RuleExerciseChoice;
   createdAt: number;
   next?: MeasureAnalysisOutput;
 }
@@ -216,7 +217,9 @@ class SDKOpenAITransport implements AITransport {
     ];
     const taskInstructions = input.ruleChoice
       ? [
-          'Choose exactly two distinct candidateIds from the supplied rule-based exercises, considering the student difficulty and the notation together.',
+          input.ruleChoice.candidates.length === 1
+            ? 'Only one unused predefined exercise remains. Return that candidate alone and tailor its descriptions to the student difficulty and its notation.'
+            : 'Choose exactly two distinct candidateIds from the supplied rule-based exercises, considering the student difficulty and the notation together.',
           'Place every requiredCandidateId first, in the supplied order. Required teaching rules take precedence over preferences. For czerny50, both candidates must have the same passageId.',
           'For czerny1, similar patterns for different hands are intentional and permitted. Keep each hand separate.',
           'Write specific skill and practice descriptions for each chosen candidate using its generatedNotation, which describes the score the student will see. Follow its reference pattern, fingering and held voices exactly.',
@@ -321,7 +324,7 @@ class SDKOpenAITransport implements AITransport {
         ],
         text: {
           format: input.ruleChoice
-            ? zodTextFormat(AIRuleExerciseChoiceSchema, 'personalized_rule_exercises')
+            ? zodTextFormat(ruleChoiceSchema(input.ruleChoice), 'personalized_rule_exercises')
             : input.continuation
             ? zodTextFormat(AIMoreExercisesSchema, 'more_practice_exercises')
             : czerny1Practice
@@ -430,8 +433,9 @@ export class OpenAIService {
   private readonly history = new Map<string, AnalysisHistory>();
 
   private remember(
+    input: AnalysisInput,
     fingerprint: string,
-    generated: GeneratedMeasureAnalysis,
+    generated: Pick<MeasureAnalysisOutput, 'analysis' | 'exercises'>,
     methodIds: string[],
     techniqueId: string,
     previous?: AnalysisHistory,
@@ -453,11 +457,24 @@ export class OpenAIService {
     } else {
       assertFreshExercises(newExercises, previous?.used ?? []);
     }
+    const used = [...(previous?.used ?? []), ...newExercises];
+    const predefinedOnly = usesPredefinedExercises(input.scoreFilename);
+    let remainingChoice: RuleExerciseChoice | undefined;
+    if (previous?.remainingChoice) {
+      remainingChoice = {
+        ...previous.remainingChoice,
+        candidates: previous.remainingChoice.candidates.filter(candidate => !methodIds.includes(candidate.methodId)),
+      };
+    } else if (predefinedOnly) {
+      // Build the unused presets once, scoped to the passage retained by this analysis.
+      remainingChoice = ruleExerciseChoice(input, { used, passageId }) ?? undefined;
+    }
     const now = Date.now();
     const analysisId = randomUUID();
     const output: MeasureAnalysisOutput = {
       ...generated,
       analysisId,
+      hasMoreExercises: !predefinedOnly || Boolean(remainingChoice?.candidates.length),
       exerciseSets: [
         ...(previous?.output.exerciseSets ?? []),
         { id: analysisId, generatedAt: new Date(now).toISOString(), exercises: generated.exercises },
@@ -466,11 +483,11 @@ export class OpenAIService {
     for (const [id, entry] of this.history) {
       if (now - entry.createdAt > 24 * 60 * 60 * 1_000) this.history.delete(id);
     }
-    // Keep bounded, immutable histories. Retrying the same continuation returns the same pair.
+    // Keep bounded, immutable histories. Retrying the same continuation returns the same set.
     while (this.history.size >= 256) this.history.delete(this.history.keys().next().value!);
     this.history.set(output.analysisId, {
       fingerprint, output, techniqueId, passageId, createdAt: now,
-      used: [...(previous?.used ?? []), ...newExercises],
+      used, remainingChoice,
     });
     if (previous) previous.next = output;
     return output;
@@ -484,7 +501,7 @@ export class OpenAIService {
         const raw = await this.getTransport().analyze(this.model!, { ...input, ruleChoice: choice }, { reasoningEffort: this.reasoningEffort });
         const result = materializeRuleChoice(raw, choice);
         if (previous) result.generated.analysis = previous.output.analysis;
-        const output = this.remember(fingerprint, result.generated, result.methodIds, choice.techniqueId, previous, result.passageId);
+        const output = this.remember(input, fingerprint, result.generated, result.methodIds, choice.techniqueId, previous, result.passageId);
         this.lastConnectionStatus = 'connected';
         this.lastConnectionMessage = null;
         return output;
@@ -501,34 +518,28 @@ export class OpenAIService {
     fingerprint: string,
     previous: AnalysisHistory,
   ): Promise<MeasureAnalysisOutput> {
-    const choice = ruleExerciseChoice(input, previous);
-    if (choice) return this.personalizedExercises(input, fingerprint, choice, previous);
-    const usedMethods = new Set(previous.used.map((exercise) => exercise.methodId));
-    if (input.czerny1Practice) {
-      const remaining = czerny1ExerciseCandidates(input.czerny1Practice).filter(candidate => !usedMethods.has(candidate.methodId));
-      if (remaining.length < 2) throw new AppError(422, 'PRACTICE_METHODS_EXHAUSTED', 'Fewer than two unused Czerny No. 1 exercises remain for this passage. Your existing exercises are unchanged; select another scale passage to continue.');
-      const pair = remaining.slice(0, 2);
-      return this.remember(fingerprint, { analysis: previous.output.analysis, exercises: [pair[0].exercise, pair[1].exercise] }, pair.map(item => item.methodId), 'czerny1', previous);
+    if (input.czerny50Practice && !input.czerny50Practice.passages.some(passage => passage.id === previous.passageId)) {
+      throw new AppError(409, 'ANALYSIS_EXPIRED', 'The measure changed. Analyze it again to start fresh.');
     }
+    const choice = previous.remainingChoice ?? ruleExerciseChoice(input, previous);
+    if (choice) {
+      if (input.difficulty) return this.personalizedExercises(input, fingerprint, choice, previous);
+      const selected = choice.candidates.slice(0, 2);
+      const exercises: ExerciseBatch = selected[1] ? [selected[0].exercise, selected[1].exercise] : [selected[0].exercise];
+      return this.remember(input, fingerprint, { analysis: previous.output.analysis, exercises },
+        selected.map(candidate => candidate.methodId), previous.techniqueId, previous, previous.passageId);
+    }
+    const usedMethods = new Set(previous.used.map((exercise) => exercise.methodId));
     let allowedMethodIds: string[];
     let reference: unknown;
     const remaining = [] as Array<{ methodId: string; exercise: GeneratedMeasureAnalysis['exercises'][number] }>;
-    const { octavePractice, czerny50Practice } = input;
+    const { octavePractice } = input;
     if (octavePractice) {
       const eligible = eligibleOctaveMethods(octavePractice);
       allowedMethodIds = [...eligible];
       reference = { context: octavePracticePromptSummary(octavePractice), methods: eligible.map(getOctaveMethod) };
       for (const methodId of eligible) {
         if (!usedMethods.has(methodId)) remaining.push({ methodId, exercise: generateOctavePracticeExercise(methodId, input.measure, octavePractice) });
-      }
-    } else if (czerny50Practice) {
-      const passage = czerny50Practice.passages.find((candidate) => candidate.id === previous.passageId);
-      if (!passage) throw new AppError(409, 'ANALYSIS_EXPIRED', 'The measure changed. Analyze it again to start fresh.');
-      const eligibleMethods = eligibleCzerny50Methods(passage, input.measure);
-      allowedMethodIds = [...eligibleMethods];
-      reference = { passage, rules: getCzerny50PracticeRules() };
-      for (const methodId of eligibleMethods) {
-        if (!usedMethods.has(methodId)) remaining.push({ methodId, exercise: generateCzerny50PracticeExercise(methodId, passage, input.measure) });
       }
     } else {
       const rules = getPracticeGuideRules();
@@ -555,24 +566,22 @@ export class OpenAIService {
     });
     if (fresh.length >= 2) {
       const pair = fresh.slice(0, 2);
-      return this.remember(fingerprint, {
+      return this.remember(input, fingerprint, {
         analysis: previous.output.analysis,
         exercises: [pair[0].exercise, pair[1].exercise],
       }, pair.map((item) => item.methodId), previous.techniqueId, previous, previous.passageId);
     }
-    const requiredMethodIds = octavePractice || czerny50Practice
+    const requiredMethodIds = octavePractice
       ? fresh.map(({ methodId }) => methodId) : allowedMethodIds.filter((id) => !usedMethods.has(id)).slice(0, 2);
     // Exercise seven has a fixed two-measure score; never ask AI to vary its pattern.
     allowedMethodIds = allowedMethodIds.filter(id => id !== 'octave-chromatic-key-transitions' || requiredMethodIds.includes(id));
-    // New source-preserving methods have fixed scores, not AI-authored variations.
-    allowedMethodIds = allowedMethodIds.filter(id => !isCzerny50AdditionalMethod(id) || requiredMethodIds.includes(id));
     const continuation: ExerciseContinuation = {
       techniqueId: previous.techniqueId,
       reference,
       allowedMethodIds,
-      requiredMethodIds: input.difficulty && !octavePractice && !czerny50Practice ? [] : requiredMethodIds,
+      requiredMethodIds: input.difficulty && !octavePractice ? [] : requiredMethodIds,
       variations: requiredMethodIds.length < 2,
-      ...(input.difficulty && !octavePractice && !czerny50Practice ? { unusedMethodIds: allowedMethodIds.filter(id => !usedMethods.has(id)) } : {}),
+      ...(input.difficulty && !octavePractice ? { unusedMethodIds: allowedMethodIds.filter(id => !usedMethods.has(id)) } : {}),
       previousExercises: previous.used,
       ...(input.difficulty && fresh.length === 1 ? { fixedExercises: fresh.map(({ methodId, exercise }) => ({
         methodId, title: exercise.title, generatedNotation: generatedExerciseNotation(exercise),
@@ -581,8 +590,7 @@ export class OpenAIService {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       try {
         const raw = await this.getTransport().analyze(this.model!, { ...input, continuation }, { reasoningEffort: this.reasoningEffort });
-        const canonicalExercises = new Map(fresh.filter(item => item.methodId === 'octave-chromatic-key-transitions'
-          || isCzerny50AdditionalMethod(item.methodId))
+        const canonicalExercises = new Map(fresh.filter(item => item.methodId === 'octave-chromatic-key-transitions')
           .map(item => [item.methodId, item.exercise]));
         const generated = materializeMoreExercises(raw, previous.output.analysis, input.measure, continuation, canonicalExercises);
         if (fresh.length === 1) {
@@ -593,7 +601,7 @@ export class OpenAIService {
             ? { ...fresh[0].exercise, explanationSentences: generated.exercises[slot].explanationSentences }
             : fresh[0].exercise;
         }
-        return this.remember(fingerprint, {
+        return this.remember(input, fingerprint, {
           analysis: previous.output.analysis,
           exercises: generated.exercises,
         }, generated.methodIds, previous.techniqueId, previous, previous.passageId);
@@ -714,6 +722,7 @@ export class OpenAIService {
       throw new AppError(409, 'ANALYSIS_EXPIRED', 'This exercise history is no longer available or the selection changed. Select a different passage to start a fresh history.');
     }
     if (previous?.next) return previous.next;
+    if (previous && !previous.output.hasMoreExercises) return previous.output;
     const operationKey = `${fingerprint}:${input.previousAnalysisId ?? 'initial'}`;
     const existing = this.inFlight.get(operationKey);
     if (existing) return existing;
@@ -723,7 +732,7 @@ export class OpenAIService {
         // Single-measure rule engines retain their exact notation behavior. The guided
         // path evaluates both measures together when the selection spans a barline.
         const czerny50Practice = measures.length === 1 ? detectCzerny50Passage(input.scoreFilename, practiceSource) : null;
-        const octavePractice = measures.length === 1 && !czerny50Practice && !czerny1Practice ? detectOctavePassage(practiceSource) : null;
+        const octavePractice = measures.length === 1 && !czerny50Practice && !czerny1Practice ? detectOctavePassage(practiceSource, input) : null;
         const preparedInput: AnalysisInput = {
           ...input,
           measure: practiceSource,
@@ -735,7 +744,7 @@ export class OpenAIService {
         };
         if (previous) return await this.moreExercises(preparedInput, fingerprint, previous);
         const choice = ruleExerciseChoice(preparedInput);
-        if (choice) return await this.personalizedExercises(preparedInput, fingerprint, choice);
+        if (choice?.candidates.length) return await this.personalizedExercises(preparedInput, fingerprint, choice);
         for (let attempt = 0; attempt < 2; attempt += 1) {
           try {
             const raw = await this.getTransport().analyze(this.model!, preparedInput, {
@@ -748,7 +757,7 @@ export class OpenAIService {
               if (pair.length !== 2) throw new AppError(422, 'CZERNY1_SCALE_REQUIRED', 'This passage does not support two Czerny No. 1 exercises.');
               this.lastConnectionStatus = 'connected';
               this.lastConnectionMessage = null;
-              return this.remember(fingerprint, { analysis: parsed.data.analysis, exercises: [pair[0].exercise, pair[1].exercise] }, pair.map(item => item.methodId), 'czerny1');
+              return this.remember(preparedInput, fingerprint, { analysis: parsed.data.analysis, exercises: [pair[0].exercise, pair[1].exercise] }, pair.map(item => item.methodId), 'czerny1');
             }
             if (octavePractice) {
               const parsedOctave = AIOctaveAnalysisSchema.safeParse(raw);
@@ -766,7 +775,7 @@ export class OpenAIService {
                 practiceSource,
                 octavePractice,
               );
-              return this.remember(fingerprint, generated, octavePractice.selectedMethods, 'octaves');
+              return this.remember(preparedInput, fingerprint, generated, octavePractice.selectedMethods, 'octaves');
             }
             if (czerny50Practice) {
               const parsedCzerny50 = AICzerny50AnalysisSchema.safeParse(raw);
@@ -784,7 +793,7 @@ export class OpenAIService {
                 practiceSource,
                 czerny50Practice,
               );
-              return this.remember(fingerprint, generated, parsedCzerny50.data.methodIds, 'czerny50', undefined, parsedCzerny50.data.passageId);
+              return this.remember(preparedInput, fingerprint, generated, parsedCzerny50.data.methodIds, 'czerny50', undefined, parsedCzerny50.data.passageId);
             }
             const parsed = AIGuidedMeasureAnalysisSchema.safeParse(raw);
             if (!parsed.success) {
@@ -796,7 +805,7 @@ export class OpenAIService {
             }
             this.lastConnectionStatus = 'connected';
             this.lastConnectionMessage = null;
-            return this.remember(fingerprint, materializeGuidedMeasureAnalysis(parsed.data, practiceSource), parsed.data.exercises.map((exercise) => exercise.methodId), parsed.data.techniqueId);
+            return this.remember(preparedInput, fingerprint, materializeGuidedMeasureAnalysis(parsed.data, practiceSource), parsed.data.exercises.map((exercise) => exercise.methodId), parsed.data.techniqueId);
           } catch (error) {
             if (!(error instanceof AppError) || error.code !== 'EXERCISES_REPEATED' || attempt === 1) throw error;
             preparedInput.generationFeedback = error.message;

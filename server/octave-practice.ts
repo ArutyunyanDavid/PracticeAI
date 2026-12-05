@@ -15,10 +15,12 @@ import {
   selectOctaveMethodPair,
 } from './octave-rules.js';
 import type {
+  AdditionalOctaveMethodId,
   OctaveMethodId,
   OctavePattern,
   OctavePracticeMethod,
 } from './octave-rules.js';
+import { reportsDiscomfort, type StudentDifficulty } from './student-difficulty.js';
 
 const HandSchema = z.enum(['right', 'left']);
 
@@ -83,6 +85,7 @@ export interface OctavePracticeContext {
   affectedHands: OctaveHand[];
   sequences: OctaveHandSequence[];
   selectedMethods: [OctaveMethodId, OctaveMethodId];
+  additionalMethods?: AdditionalOctaveMethodId[];
 }
 
 export function getOctavePracticeRules(): Readonly<typeof OCTAVE_RULES> {
@@ -379,7 +382,19 @@ function overallPattern(sequences: OctaveHandSequence[]): OctavePattern {
   ))[0];
 }
 
-export function detectOctavePassage(measure: ExtractedMeasure): OctavePracticeContext | null {
+function repeatedOctave(sequence: OctaveHandSequence): OctaveAttack | undefined {
+  return sequence.attacks.find((attack, i) => {
+    const next = sequence.attacks[i + 1];
+    return next && attack.lower.midi === next.lower.midi
+      && attack.lower.step === next.lower.step && attack.lower.alter === next.lower.alter
+      && Math.abs(attack.onsetQuarterNotes + attack.durationQuarterNotes - next.onsetQuarterNotes)
+        <= OCTAVE_RULES.detection.onsetToleranceQuarterNotes;
+  });
+}
+
+export function detectOctavePassage(
+  measure: ExtractedMeasure, study?: { scoreFilename: string; difficulty?: StudentDifficulty },
+): OctavePracticeContext | null {
   const candidates = measure.parts
     .filter((part) => partSupportsHandInference(part, measure.parts.length === 1))
     .map((part) => ({ part, sequences: bestSequencesForPart(part) }))
@@ -394,7 +409,11 @@ export function detectOctavePassage(measure: ExtractedMeasure): OctavePracticeCo
 
   const pattern = overallPattern(selected.sequences);
   const attackCount = Math.min(...selected.sequences.map((sequence) => sequence.attacks.length));
-  const selectedMethods = selectOctaveMethodPair(pattern, attackCount, chromaticOctaveSequences(selected.sequences).length > 0);
+  const additionalMethods = study?.scoreFilename.toLowerCase() === OCTAVE_RULES.additionalExercises.scoreFilename.toLowerCase()
+    ? OCTAVE_RULES.additionalExercises.methods.filter(method => method.id !== 'octave-sustained-finger-and-repeated-notes'
+      || (!reportsDiscomfort(study.difficulty) && selected.sequences.some(repeatedOctave))).map(method => method.id)
+    : undefined;
+  const selectedMethods = selectOctaveMethodPair(pattern, attackCount, chromaticOctaveSequences(selected.sequences).length > 0, additionalMethods);
   if (!selectedMethods) return null;
   return {
     rulesVersion: OCTAVE_RULES.schemaVersion,
@@ -407,6 +426,7 @@ export function detectOctavePassage(measure: ExtractedMeasure): OctavePracticeCo
       attacks: [...sequence.attacks],
     })),
     selectedMethods: [...selectedMethods],
+    ...(additionalMethods ? { additionalMethods } : {}),
   };
 }
 
@@ -434,6 +454,7 @@ export function octavePracticePromptSummary(context: OctavePracticeContext): Rec
       attackCount,
       context.selectedMethods,
       chromaticOctaveSequences(context.sequences).length > 0,
+      context.additionalMethods,
     ),
   };
 }
@@ -451,7 +472,9 @@ interface DrillEvent {
   pitches: OctavePitch[];
   fingerings: Array<1 | 4 | 5>;
   rest?: boolean;
-  articulation?: 'accent';
+  articulation?: 'accent' | 'staccato';
+  slur?: { pitchIndex: number; type: 'start' | 'stop' };
+  stem?: 'up' | 'down';
   accidentals?: Array<string | undefined>;
   tieStart?: boolean;
   tieStop?: boolean;
@@ -468,6 +491,8 @@ interface DrillStaff {
 interface DrillMeasure {
   label: string;
   staves: DrillStaff[];
+  // The stationary-octave drill has a second simultaneous voice on its single staff.
+  secondVoice?: DrillEvent[];
   directions?: string[];
   endDirections?: string[];
   timeSignature?: '4/4';
@@ -483,12 +508,14 @@ interface DrillBeam {
 
 interface ExpectedNote {
   staff: number;
+  voice: number;
   onsetTicks: number;
   durationTicks: number;
   pitch: { step: string; alter: number; octave: number } | null;
   chord: boolean;
   fingering: string | null;
   articulation: string | null;
+  slur: string | null;
   beams: DrillBeam[];
   ties: string[];
 }
@@ -657,7 +684,7 @@ function chromaticOctaveSequences(sequences: OctaveHandSequence[]): OctaveHandSe
 
 export function eligibleOctaveMethods(context: OctavePracticeContext): readonly OctaveMethodId[] {
   const attackCount = Math.min(...context.sequences.map(sequence => sequence.attacks.length));
-  return eligibleOctaveMethodIds(context.pattern, attackCount, chromaticOctaveSequences(context.sequences).length > 0);
+  return eligibleOctaveMethodIds(context.pattern, attackCount, chromaticOctaveSequences(context.sequences).length > 0, context.additionalMethods);
 }
 
 function outerFinger(pitch: OctavePitch): 4 | 5 {
@@ -1058,6 +1085,54 @@ function progressiveGroupMeasures(context: OctavePracticeContext): DrillMeasure[
   }];
 }
 
+function singleOctaveTone(attack: OctaveAttack, position: 'lower' | 'upper', index: number): DrillEvent {
+  return {
+    pitches: [attack[position]], fingerings: [fingerForPitch(attack.hand, position, attack[position])],
+    onsetTicks: index * EIGHTH.ticks, duration: EIGHTH,
+  };
+}
+
+function additionalOctaveMeasures(methodId: AdditionalOctaveMethodId, context: OctavePracticeContext): DrillMeasure[] {
+  const method = OCTAVE_RULES.additionalExercises.methods.find(rule => rule.id === methodId)!;
+  return context.sequences.flatMap(sequence => {
+    const stationary = repeatedOctave(sequence);
+    if (methodId === 'octave-sustained-finger-and-repeated-notes' && !stationary) return [];
+    return method.notation.passes.map((label, pass) => {
+      const cue = `${handTitle([sequence.hand])}: ${label}`;
+      if (methodId === 'octave-broken-octaves') {
+        const events = sequence.attacks.flatMap((attack, i) => [
+          singleOctaveTone(attack, pass === 0 ? 'lower' : 'upper', 2 * i),
+          singleOctaveTone(attack, pass === 0 ? 'upper' : 'lower', 2 * i + 1),
+        ]);
+        return oneHandMeasure(sequence, cue, events);
+      }
+      if (methodId === 'octave-sustained-finger-and-repeated-notes') {
+        const count = method.notation.repeatedEighths!;
+        const moving = pass === 0 ? 'lower' : 'upper';
+        const held = pass === 0 ? 'upper' : 'lower';
+        const events = Array.from({ length: count }, (_, i): DrillEvent => ({
+          ...singleOctaveTone(stationary!, moving, i), stem: moving === 'upper' ? 'up' : 'down',
+        }));
+        return {
+          ...oneHandMeasure(sequence, cue, events),
+          secondVoice: [{
+            ...singleOctaveTone(stationary!, held, 0), duration: { ticks: count * EIGHTH.ticks, type: 'half' },
+            stem: held === 'upper' ? 'up' : 'down',
+          }],
+        };
+      }
+      const outer = sequence.hand === 'right' ? 1 : 0;
+      const events = sequence.attacks.map((attack, i): DrillEvent => ({
+        onsetTicks: i * EIGHTH.ticks, duration: EIGHTH, pitches: [attack.lower, attack.upper],
+        fingerings: octaveFingerings(sequence.hand, attack.lower, attack.upper),
+        ...(pass === 1 ? { articulation: 'staccato' }
+          : i === 0 || i === sequence.attacks.length - 1 ? { slur: { pitchIndex: outer, type: i === 0 ? 'start' : 'stop' } } : {}),
+      }));
+      return oneHandMeasure(sequence, cue, events);
+    });
+  });
+}
+
 function measuresForMethod(
   methodId: OctaveMethodId,
   context: OctavePracticeContext,
@@ -1078,6 +1153,10 @@ function measuresForMethod(
       return repeatedPairAccentMeasures(context);
     case 'octave-chromatic-key-transitions':
       return chromaticOctaveMeasures(context, sourceMeasure);
+    case 'octave-broken-octaves':
+    case 'octave-sustained-finger-and-repeated-notes':
+    case 'octave-legato-and-staccato':
+      return additionalOctaveMeasures(methodId, context);
     default:
       throw invalidOctaveExercise();
   }
@@ -1199,6 +1278,7 @@ function notationsXml(event: DrillEvent, pitchIndex: number): string {
   const contents: string[] = [];
   if (event.tieStop) contents.push('<tied type="stop"/>');
   if (event.tieStart) contents.push('<tied type="start"/>');
+  if (event.slur?.pitchIndex === pitchIndex) contents.push(`<slur number="1" type="${event.slur.type}"/>`);
   if (event.articulation && pitchIndex === 0) {
     contents.push(`<articulations><${event.articulation}/></articulations>`);
   }
@@ -1207,12 +1287,12 @@ function notationsXml(event: DrillEvent, pitchIndex: number): string {
   return contents.length > 0 ? `<notations>${contents.join('')}</notations>` : '';
 }
 
-function drillEventXml(event: DrillEvent, staffNumber: number, beams: DrillBeam[]): string {
+function drillEventXml(event: DrillEvent, staffNumber: number, voiceNumber: number, beams: DrillBeam[]): string {
   if (event.rest) {
     return [
       '<note><rest/>',
       `<duration>${event.duration.ticks}</duration>`,
-      `<voice>${staffNumber}</voice>`,
+      `<voice>${voiceNumber}</voice>`,
       writtenDurationXml(event.duration),
       `<staff>${staffNumber}</staff>`,
       '</note>',
@@ -1229,9 +1309,10 @@ function drillEventXml(event: DrillEvent, staffNumber: number, beams: DrillBeam[
     `<duration>${event.duration.ticks}</duration>`,
     event.tieStop ? '<tie type="stop"/>' : '',
     event.tieStart ? '<tie type="start"/>' : '',
-    `<voice>${staffNumber}</voice>`,
+    `<voice>${voiceNumber}</voice>`,
     writtenDurationXml(event.duration),
     event.accidentals?.[pitchIndex] ? `<accidental>${event.accidentals[pitchIndex]}</accidental>` : '',
+    event.stem ? `<stem>${event.stem}</stem>` : '',
     `<staff>${staffNumber}</staff>`,
     pitchIndex === 0
       ? beams.map((beam) => `<beam number="${beam.number}">${beam.value}</beam>`).join('')
@@ -1241,8 +1322,17 @@ function drillEventXml(event: DrillEvent, staffNumber: number, beams: DrillBeam[
   ].join('')).join('');
 }
 
+function measureVoices(measure: DrillMeasure) {
+  const voices = measure.staves.map(staff => ({ ...staff, voiceNumber: staff.number }));
+  if (measure.secondVoice) {
+    if (voices.length !== 1) throw invalidOctaveExercise();
+    voices.push({ ...voices[0], voiceNumber: 2, events: measure.secondVoice });
+  }
+  return voices;
+}
+
 function measureTotalTicks(measure: DrillMeasure): number {
-  return Math.max(...measure.staves.flatMap((staff) => (
+  return Math.max(...measureVoices(measure).flatMap((staff) => (
     staff.events.map((event) => event.onsetTicks + event.duration.ticks)
   )));
 }
@@ -1254,28 +1344,31 @@ function measuredPatterns(patterns: DrillMeasure[], source: ExtractedMeasure, pa
     // Exercise 7 explicitly requests 4/4 in the rules. Other methods retain the source meter.
     const meter = exerciseMeter(pattern.timeSignature === '4/4' ? undefined : sourceTime);
     const count = Math.ceil(measureTotalTicks(pattern) / meter.ticks);
-    const voices = pattern.staves.map(staff => partitionExerciseVoice(staff.events, meter.ticks, count));
+    const voices = measureVoices(pattern).map(voice => partitionExerciseVoice(voice.events, meter.ticks, count)
+      .map(bar => bar.map((fragment): DrillEvent => {
+        const event = fragment.source;
+        return {
+          ...(event ?? { pitches: [], fingerings: [], rest: true }),
+          onsetTicks: fragment.onsetTicks, duration: fragment.duration,
+          tieStart: fragment.tieStart, tieStop: fragment.tieStop,
+          articulation: fragment.tieStop ? undefined : event?.articulation,
+          slur: (event?.slur?.type === 'start' && fragment.tieStop) || (event?.slur?.type === 'stop' && fragment.tieStart)
+            ? undefined : event?.slur,
+        };
+      })));
     return Array.from({ length: count }, (_, index) => ({
       ...pattern,
       startsPattern: index === 0,
       label: index === 0 ? pattern.label : '',
       directions: index === 0 ? pattern.directions : [],
       endDirections: index === count - 1 ? pattern.endDirections : [],
-      staves: pattern.staves.map((staff, staffIndex) => ({
-        ...staff,
-        events: voices[staffIndex][index].map(fragment => ({
-          ...(fragment.source ?? { pitches: [], fingerings: [], rest: true }),
-          onsetTicks: fragment.onsetTicks,
-          duration: fragment.duration,
-          tieStart: fragment.tieStart, tieStop: fragment.tieStop,
-          articulation: fragment.tieStop ? undefined : fragment.source?.articulation,
-        })),
-      })),
+      staves: pattern.staves.map((staff, i) => ({ ...staff, events: voices[i][index] })),
+      ...(pattern.secondVoice ? { secondVoice: voices[1][index] } : {}),
     }));
   });
 }
 
-function staffTimelineXml(staff: DrillStaff, totalTicks: number): string {
+function staffTimelineXml(staff: DrillStaff & { voiceNumber: number }, totalTicks: number): string {
   let cursor = 0;
   const xml: string[] = [];
   const events = [...staff.events].sort((first, second) => first.onsetTicks - second.onsetTicks);
@@ -1285,16 +1378,16 @@ function staffTimelineXml(staff: DrillStaff, totalTicks: number): string {
     if (event.onsetTicks > cursor) {
       xml.push(
         `<forward><duration>${event.onsetTicks - cursor}</duration>`
-        + `<voice>${staff.number}</voice><staff>${staff.number}</staff></forward>`,
+        + `<voice>${staff.voiceNumber}</voice><staff>${staff.number}</staff></forward>`,
       );
     }
-    xml.push(drillEventXml(event, staff.number, beamAssignments.get(event) ?? []));
+    xml.push(drillEventXml(event, staff.number, staff.voiceNumber, beamAssignments.get(event) ?? []));
     cursor = event.onsetTicks + event.duration.ticks;
   }
   if (cursor < totalTicks) {
     xml.push(
       `<forward><duration>${totalTicks - cursor}</duration>`
-      + `<voice>${staff.number}</voice><staff>${staff.number}</staff></forward>`,
+      + `<voice>${staff.voiceNumber}</voice><staff>${staff.number}</staff></forward>`,
     );
   }
   return xml.join('');
@@ -1325,7 +1418,7 @@ function serializeDrillMusicXml(
     const totalTicks = measureTotalTicks(measure);
     if (totalTicks <= 0 || totalTicks > TICKS_PER_QUARTER * 256) throw invalidOctaveExercise();
     const contents: string[] = [];
-    measure.staves.forEach((staff, staffIndex) => {
+    measureVoices(measure).forEach((staff, staffIndex) => {
       if (staffIndex > 0) contents.push(`<backup><duration>${totalTicks}</duration></backup>`);
       contents.push(staffTimelineXml(staff, totalTicks));
     });
@@ -1363,7 +1456,7 @@ function serializeDrillMusicXml(
 }
 
 function expectedNotes(measure: DrillMeasure): ExpectedNote[] {
-  return measure.staves.flatMap((staff) => {
+  return measureVoices(measure).flatMap((staff) => {
     const events = [...staff.events]
       .sort((first, second) => first.onsetTicks - second.onsetTicks);
     const beamAssignments = drillBeamAssignments(events);
@@ -1372,24 +1465,28 @@ function expectedNotes(measure: DrillMeasure): ExpectedNote[] {
         if (event.rest) {
           return [{
             staff: staff.number,
+            voice: staff.voiceNumber,
             onsetTicks: event.onsetTicks,
             durationTicks: event.duration.ticks,
             pitch: null,
             chord: false,
             fingering: null,
             articulation: null,
+            slur: null,
             beams: [],
             ties: [],
           }];
         }
         return event.pitches.map((pitch, pitchIndex) => ({
           staff: staff.number,
+          voice: staff.voiceNumber,
           onsetTicks: event.onsetTicks,
           durationTicks: event.duration.ticks,
           pitch: { step: pitch.step, alter: pitch.alter, octave: pitch.octave },
           chord: pitchIndex > 0,
           fingering: event.fingerings[pitchIndex] ? String(event.fingerings[pitchIndex]) : null,
           articulation: pitchIndex === 0 ? event.articulation ?? null : null,
+          slur: pitchIndex === event.slur?.pitchIndex ? event.slur.type : null,
           beams: pitchIndex === 0 ? beamAssignments.get(event) ?? [] : [],
           ties: [...(event.tieStart ? ['start'] : []), ...(event.tieStop ? ['stop'] : [])],
         }));
@@ -1438,6 +1535,7 @@ function actualNotes(part: ExtractedMeasurePart): ExpectedNote[] {
       if (durationQuarterNotes === null) throw invalidOctaveExercise();
       return {
         staff: finiteNumber(event.staff) ?? 1,
+        voice: Number(event.voice ?? 1),
         onsetTicks: Math.round((finiteNumber(event.onsetQuarterNotes) ?? 0) * TICKS_PER_QUARTER),
         durationTicks: Math.round(durationQuarterNotes * TICKS_PER_QUARTER),
         pitch: pitch
@@ -1446,6 +1544,7 @@ function actualNotes(part: ExtractedMeasurePart): ExpectedNote[] {
         chord: Boolean(event.chord),
         fingering: eventFingering(event),
         articulation: eventArticulation(event),
+        slur: asRecordArray(event.slurs).map(mark => String(asRecord(mark.attributes)?.type)).join(',') || null,
         beams: eventBeams(event),
         ties: [...new Set(asRecordArray(event.ties).map(tie => String(asRecord(tie.attributes)?.type)))].sort(),
       };
@@ -1501,6 +1600,41 @@ export function validateOctaveExerciseMusicXml(
       throw invalidOctaveExercise();
     }
     switch (methodId) {
+      case 'octave-broken-octaves':
+      case 'octave-sustained-finger-and-repeated-notes':
+      case 'octave-legato-and-staccato': {
+        const sequences = context.sequences.filter(sequence =>
+          methodId !== 'octave-sustained-finger-and-repeated-notes' || repeatedOctave(sequence));
+        if (!sequences.length || measures.length !== sequences.length * 2) throw invalidOctaveExercise();
+        measures.forEach((measure, i) => {
+          const sequence = sequences[Math.floor(i / 2)];
+          const staff = measure.staves[0];
+          const firstPass = i % 2 === 0;
+          if (measure.staves.length !== 1 || staff.hand !== sequence.hand) throw invalidOctaveExercise();
+          if (methodId === 'octave-sustained-finger-and-repeated-notes') {
+            const attack = repeatedOctave(sequence)!;
+            const held = measure.secondVoice?.[0];
+            if (!held || measure.secondVoice?.length !== 1 || held.onsetTicks !== 0 || held.pitches.length !== 1
+              || held.pitches[0].midi !== (firstPass ? attack.upper : attack.lower).midi
+              || staff.events.length !== 4 || held.duration.ticks !== 4 * EIGHTH.ticks
+              || staff.events.some((e, j) => e.pitches.length !== 1 || e.pitches[0].midi !== (firstPass ? attack.lower : attack.upper).midi
+                || e.onsetTicks !== j * EIGHTH.ticks)) throw invalidOctaveExercise();
+          } else if (methodId === 'octave-broken-octaves') {
+            if (staff.events.length !== sequence.attacks.length * 2 || staff.events.some((e, j) => {
+              const attack = sequence.attacks[Math.floor(j / 2)];
+              const pitch = (j % 2 === 0) === firstPass ? attack.lower : attack.upper;
+              return e.pitches.length !== 1 || e.pitches[0].midi !== pitch.midi;
+            })) throw invalidOctaveExercise();
+          } else if (staff.events.length !== sequence.attacks.length || staff.events.some((e, j) => {
+            const attack = sequence.attacks[j];
+            const slur = !firstPass ? undefined : j === 0 ? 'start' : j === staff.events.length - 1 ? 'stop' : undefined;
+            return e.pitches.length !== 2 || e.pitches[0].midi !== attack.lower.midi || e.pitches[1].midi !== attack.upper.midi
+              || e.articulation !== (firstPass ? undefined : 'staccato') || e.slur?.type !== slur
+              || (e.slur && e.slur.pitchIndex !== (staff.hand === 'right' ? 1 : 0));
+          })) throw invalidOctaveExercise();
+        });
+        break;
+      }
       case 'octave-chromatic-key-transitions': {
         const sequences = chromaticOctaveSequences(context.sequences).sort((a, b) => a.sourceStaff - b.sourceStaff);
         const method = getOctaveMethod(methodId);
@@ -1635,7 +1769,8 @@ function generatedExercise(
 ): GeneratedPracticeExercise {
   const hands = methodId === 'octave-chromatic-key-transitions'
     ? chromaticOctaveSequences(context.sequences).map(sequence => sequence.hand)
-    : context.affectedHands;
+    : methodId === 'octave-sustained-finger-and-repeated-notes'
+      ? context.sequences.filter(repeatedOctave).map(sequence => sequence.hand) : context.affectedHands;
   const copy = exerciseCopy(methodId, hands);
   const bars = measuredPatterns(measures, sourceMeasure, context.partId);
   if (bars.length !== measures.length) {

@@ -17,10 +17,11 @@ import {
 } from '../server/exercise-musicxml.js';
 import { extractMeasureForAnalysis } from '../server/measure.js';
 import { eligibleOctaveMethodIds, getOctaveMethod } from '../server/octave-rules.js';
-import { eligibleOctaveMethods } from '../server/octave-practice.js';
+import { eligibleOctaveMethods, generateOctavePracticeExercise } from '../server/octave-practice.js';
 import { assertMusicXml } from '../server/xml.js';
 import { rememberExercise } from '../server/exercise-history.js';
 import { CZERNY50_METHOD_IDS } from '../server/czerny50-rules.js';
+import { eligibleCzerny50Methods, generateCzerny50PracticeExercise } from '../server/czerny50-practice.js';
 import { OpenAIService } from '../server/openai.js';
 import type { AITransport, AnalysisInput, AnalysisModelSettings } from '../server/openai.js';
 
@@ -354,6 +355,40 @@ describe('fresh exercises for the same measure', () => {
     await expect(ai.analyze({ ...source, previousAnalysisId: result.analysisId })).rejects.toMatchObject({ code: 'OPENAI_INVALID_RESPONSE' });
   });
 
+  it.each([false, true])('exhausts the expanded No. 49 octave library with a final singleton (personalized=%s)', async personalized => {
+    const xml = octaveApiXml.replaceAll('<step>D</step>', '<step>C</step><alter>1</alter>');
+    const transport = new FakeTransport();
+    const firstMethods = ['octave-separate-finger-lines', 'octave-dotted-rhythm-variations'] as const;
+    transport.resultForInput = prepared => {
+      expect(prepared.continuation).toBeUndefined();
+      if (prepared.ruleChoice) return { analysis: goodAnalysis.analysis, exercises: prepared.ruleChoice.candidates.slice(0, 2).map(c => ({
+        candidateId: c.id, explanationSentences: c.exercise.explanationSentences,
+      })) };
+      prepared.octavePractice!.selectedMethods = [...firstMethods];
+      return { analysis: goodAnalysis.analysis };
+    };
+    const ai = service(transport);
+    const source = { ...input(xml, 'Czerny_etude_49.mscz'), ...(personalized ? { difficulty: { kind: 'tempo' as const } } : {}) };
+    const first = await ai.analyze(source);
+    const context = transport.lastInput!.octavePractice!;
+    const methods = eligibleOctaveMethods(context);
+    expect(methods).toHaveLength(7);
+    expect(first.hasMoreExercises).toBe(true);
+    const second = await ai.analyze({ ...source, previousAnalysisId: first.analysisId });
+    expect(second.hasMoreExercises).toBe(true);
+    const third = await ai.analyze({ ...source, previousAnalysisId: second.analysisId });
+    expect(third.hasMoreExercises).toBe(true);
+    const last = await ai.analyze({ ...source, previousAnalysisId: third.analysisId });
+    expect(last.exerciseSets.map(set => set.exercises.length)).toEqual([2, 2, 2, 1]);
+    const expected = methods.map(method => generateOctavePracticeExercise(method, source.measure, context).musicXml);
+    expect(last.exerciseSets.flatMap(set => set.exercises.map(e => e.musicXml)).sort()).toEqual(expected.sort());
+    expect(third.exercises[0].title).toContain('Chromatic Octave Key Transitions');
+    expect(last.exercises[0].title).toContain('Legato and Staccato Octaves');
+    expect(last.hasMoreExercises).toBe(false);
+    expect(await ai.analyze({ ...source, previousAnalysisId: last.analysisId })).toEqual(last);
+    expect(transport.analyzeCalls).toBe(personalized ? 4 : 1);
+  });
+
   it('returns a fresh pair, preserves feedback, and replays a continuation without another AI call', async () => {
     const transport = new FakeTransport();
     const ai = service(transport);
@@ -479,26 +514,58 @@ describe('fresh exercises for the same measure', () => {
     expect(new Set(allExercises.map((exercise) => rememberExercise(exercise, '').fingerprint)).size).toBe(allExercises.length);
   });
 
-  it('offers additional Czerny exercises after the original six without an extra AI call', async () => {
+  it.each([false, true])('uses all No. 50 presets from the retained passage and stops after the last one (personalized=%s)', async personalized => {
     const transport = new FakeTransport();
     transport.result = { analysis: 'The quick notes can become uneven as your fingers change position. Keeping each note clear takes careful timing.', passageId: 'czerny50-passage-1', methodIds: CZERNY50_METHOD_IDS.slice(0, 2) };
     const ai = service(transport);
-    const source = input(czerny50ApiXml, 'Czerny_etude_50.mscz');
+    const source = { ...input(czerny50ApiXml, 'Czerny_etude_50.mscz'), ...(personalized ? { difficulty: { kind: 'fingering' as const } } : {}) };
+    if (personalized) transport.resultForInput = prepared => {
+      const candidates = prepared.ruleChoice!.candidates.filter(c => c.passageId === 'czerny50-passage-1');
+      return { analysis: goodAnalysis.analysis, exercises: candidates.slice(0, 2).map(c => ({
+        candidateId: c.id, explanationSentences: c.exercise.explanationSentences,
+      })) };
+    };
     let result = await ai.analyze(source);
     const allExercises = [...result.exercises];
     for (let pair = 0; pair < 2; pair += 1) {
       result = await ai.analyze({ ...source, previousAnalysisId: result.analysisId });
       allExercises.push(...result.exercises);
     }
-    expect(transport.analyzeCalls).toBe(1);
-    transport.result = continuationPlan([...CZERNY50_METHOD_IDS], 0);
+    expect(transport.analyzeCalls).toBe(personalized ? 3 : 1);
     result = await ai.analyze({ ...source, previousAnalysisId: result.analysisId });
     allExercises.push(...result.exercises);
-    expect(transport.analyzeCalls).toBe(1);
+    expect(transport.analyzeCalls).toBe(personalized ? 4 : 1);
     expect(result.exercises.map(exercise => exercise.title)).toEqual([
       'Exercise 7: Four-Note Groups with Rests', 'Exercise 8: Gradually Expanding Note Groups',
     ]);
     expect(new Set(allExercises.map((exercise) => rememberExercise(exercise, '').fingerprint)).size).toBe(8);
+    const context = transport.lastInput!.czerny50Practice!;
+    const passage = context.passages.find(p => p.id === 'czerny50-passage-1')!;
+    const expected = eligibleCzerny50Methods(passage, source.measure).map(method => generateCzerny50PracticeExercise(method, passage, source.measure).musicXml);
+    while (allExercises.length < expected.length) {
+      expect(result.hasMoreExercises).toBe(true);
+      result = await ai.analyze({ ...source, previousAnalysisId: result.analysisId });
+      expect(result.exercises).toHaveLength(Math.min(2, expected.length - allExercises.length));
+      allExercises.push(...result.exercises);
+    }
+    expect(allExercises.map(e => e.musicXml).sort()).toEqual(expected.sort());
+    expect(result.exercises).toHaveLength(1);
+    expect(result.hasMoreExercises).toBe(false);
+    expect(await ai.analyze({ ...source, previousAnalysisId: result.analysisId })).toEqual(result);
+    expect(transport.analyzeCalls).toBe(personalized ? result.exerciseSets.length : 1);
+  });
+
+  it.each(['Czerny_etude_49.mscz', 'Czerny_etude_50.mscz'])('finishes a guided pair with no matching study passage in %s', async filename => {
+    const transport = new FakeTransport();
+    const ai = service(transport);
+    const source = input(analysisXml, filename);
+    const first = await ai.analyze(source);
+    expect(transport.lastInput!.octavePractice).toBeNull();
+    expect(transport.lastInput!.czerny50Practice).toBeNull();
+    expect(first.hasMoreExercises).toBe(false);
+    expect(first.exerciseSets).toHaveLength(1);
+    expect(await ai.analyze({ ...source, previousAnalysisId: first.analysisId })).toEqual(first);
+    expect(transport.analyzeCalls).toBe(1);
   });
 
   it('validates the API continuation reference and returns the new analysis identifier', async () => {
@@ -506,6 +573,7 @@ describe('fresh exercises for the same measure', () => {
     const { app, scoreId } = await fixture(transport);
     const url = `/api/scores/${scoreId}/measures/2/analyze`;
     const first = await request(app).post(url).send({}).expect(200);
+    expect(first.body.analysis.hasMoreExercises).toBe(true);
     expect(first.body.analysis.analysisId).toMatch(/^[a-f0-9-]{36}$/);
     await request(app).post(url).send({ previousAnalysisId: 7 }).expect(400);
     transport.result = continuationPlan(['general-focused-reduction', 'general-contrasting-variation']);

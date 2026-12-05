@@ -99,9 +99,9 @@ function exerciseMusicXml(marker, exerciseNumber) {
   ].join('');
 }
 
-function analysisPayload(requestDetails, marker) {
+function analysisPayload(requestDetails, marker, { exerciseCount = 2, hasMoreExercises = true } = {}) {
   const analysisId = `00000000-0000-0000-0000-${String(requestDetails.sequence).padStart(12, '0')}`;
-  const exercises = [1, 2].map((number) => ({
+  const exercises = [1, 2].slice(0, exerciseCount).map((number) => ({
     title: `${marker} exercise ${number}`,
     explanationSentences: [
       `${marker} target ${number} uses the selected musical material.`,
@@ -121,6 +121,7 @@ function analysisPayload(requestDetails, marker) {
       measures: requestDetails.responseMeasures,
       analysis: analysisText(marker, requestDetails.responseMeasureLabel),
       exercises,
+      hasMoreExercises,
       exerciseSets: [{ id: analysisId, exercises, generatedAt: new Date().toISOString() }],
       model: 'gpt-5-mini-ui-test',
       reasoningEffort: 'medium',
@@ -182,7 +183,7 @@ async function installAiMocks(targetPage) {
     plan.startedDeferred.resolve(details);
     const outcome = await plan.outcomeDeferred.promise;
     if (outcome.kind === 'success') {
-      const payload = analysisPayload(details, outcome.marker);
+      const payload = analysisPayload(details, outcome.marker, outcome.options);
       const prior = previousAnalyses.get(body.previousAnalysisId);
       if (prior) {
         payload.analysis.analysis = prior.analysis;
@@ -214,8 +215,8 @@ async function installAiMocks(targetPage) {
       return {
         started: startedDeferred.promise,
         completed: completedDeferred.promise,
-        succeed(marker) {
-          outcomeDeferred.resolve({ kind: 'success', marker });
+        succeed(marker, options) {
+          outcomeDeferred.resolve({ kind: 'success', marker, options });
         },
         fail(status, code, message, retryAfter) {
           outcomeDeferred.resolve({ kind: 'failure', status, code, message, retryAfter });
@@ -312,7 +313,7 @@ async function assertOneHighlight(page, pageNumber) {
   );
 }
 
-async function assertAnalysis(assistant, marker, measure, feedbackMarker = marker, setIndex = 0) {
+async function assertAnalysis(assistant, marker, measure, feedbackMarker = marker, setIndex = 0, exerciseCount = 2) {
   const panel = assistant.getByTestId('measure-analysis');
   const measures = Array.isArray(measure) ? measure : [measure];
   const label = measures.map((item) => item.label).join('–');
@@ -324,8 +325,8 @@ async function assertAnalysis(assistant, marker, measure, feedbackMarker = marke
   const set = panel.getByTestId('exercise-set').nth(setIndex);
   await set.getByRole('heading', { name: `Set ${setIndex + 1}`, exact: true }).waitFor();
   const exercises = set.getByTestId('practice-exercise');
-  await waitForCount(exercises, 2, 'AI analysis must contain exactly two exercises.');
-  for (let index = 0; index < 2; index += 1) {
+  await waitForCount(exercises, exerciseCount, 'The exercise set has the wrong number of exercises.');
+  for (let index = 0; index < exerciseCount; index += 1) {
     const exerciseNumber = index + 1;
     const exercise = exercises.nth(index);
     await exercise.getByText(`${marker} exercise ${exerciseNumber}`, { exact: true }).waitFor();
@@ -338,9 +339,9 @@ async function assertAnalysis(assistant, marker, measure, feedbackMarker = marke
   }
 
   const notationRoots = set.getByTestId('exercise-notation');
-  await waitForCount(notationRoots, 2, 'Exactly two exercise notation viewers must be present.');
+  await waitForCount(notationRoots, exerciseCount, 'Each exercise must have its own notation viewer.');
   await waitForCount(panel.getByTestId('exercise-notation-error'), 0, 'An exercise notation viewer failed.');
-  for (let index = 0; index < 2; index += 1) {
+  for (let index = 0; index < exerciseCount; index += 1) {
     const notation = notationRoots.nth(index);
     await notation.locator('svg').waitFor({ state: 'visible', timeout: 20_000 });
     const scoreBounds = await notation.boundingBox();
@@ -986,10 +987,23 @@ try {
   await clickMeasure(measureC.id);
   assert(await desktopAssistant.getByRole('button', { name: /Analysis in progress/ }).isDisabled(), 'Selection changes allowed a duplicate request.');
   await clickMeasure(measureA.id);
-  oldSessionPlan.succeed('Continued');
+  oldSessionPlan.succeed('Continued', { exerciseCount: 1, hasMoreExercises: false });
   await oldSessionPlan.completed;
-  await assertAnalysis(desktopAssistant, 'Continued', measureC, 'Revisited', 1);
+  await assertAnalysis(desktopAssistant, 'Continued', measureC, 'Revisited', 1, 1);
   await assertSelectedMeasure(desktopAssistant, measureA.index);
+  const moreButton = desktopAssistant.getByRole('button', { name: 'Give More Exercises', exact: true });
+  await waitForCount(moreButton, 0, 'The last exercise should hide Give More Exercises.');
+  await desktopAssistant.getByRole('button', { name: 'Clean exercises', exact: true }).click();
+  await waitForCount(desktopAssistant.getByTestId('exercise-set'), 0, 'The final set was not cleared.');
+  await waitForCount(desktopAssistant.getByRole('button', { name: 'Generate Exercises', exact: true }), 0, 'Cleaning must preserve exhaustion.');
+  const newMeasurePlan = aiMocks.queueAnalysis(measureA);
+  await desktopAssistant.getByRole('button', { name: 'Analyze Measure', exact: true }).click();
+  assert((await newMeasurePlan.started).body.previousAnalysisId === undefined, 'Another measure inherited the exhausted history.');
+  await waitForCount(moreButton, 0, 'The pending analysis should retain the displayed availability.');
+  newMeasurePlan.succeed('NewMeasure');
+  await newMeasurePlan.completed;
+  await assertAnalysis(desktopAssistant, 'NewMeasure', measureA);
+  await waitForCount(moreButton, 1, 'A new measure with unused exercises should restore Give More Exercises.');
   assert(aiMocks.unexpectedRequests.length === 0, aiMocks.unexpectedRequests.join('\n'));
 
   await page.screenshot({ path: path.resolve('.cache/viewer.png'), fullPage: false });
@@ -1103,6 +1117,7 @@ try {
       'more exercises for the displayed measure',
       'exercise history sent on replacements',
       'new exercises preserve feedback and append sets of two',
+      'final single exercise renders, exhaustion hides the button, and a new measure restores it',
       'clean exercises preserves history and hides earlier sets',
       'selection preserves results and history until successful replacement',
       'two OSMD-rendered exercise scores',

@@ -1,19 +1,21 @@
 import { describe, expect, it, vi } from 'vitest';
 import { XMLParser } from 'fast-xml-parser';
 import { extractMeasureForAnalysis } from '../server/measure.js';
-import { detectCzerny1Passage, generateCzerny1Exercise, getCzerny1PracticeRules } from '../server/czerny1-practice.js';
+import { czerny1ExerciseCandidates, detectCzerny1Passage, generateCzerny1Exercise, getCzerny1PracticeRules } from '../server/czerny1-practice.js';
+import { validateExerciseRhythm } from '../server/exercise-rhythm.js';
 import { OpenAIService } from '../server/openai.js';
 import type { AnalysisInput } from '../server/openai.js';
 
 const filename = 'Czerny_Etude_1.mscz';
 const analysis = 'This scale passage needs even finger movement and a relaxed hand. Practice the printed finger patterns slowly before increasing the speed.';
 const rules = getCzerny1PracticeRules();
-function source(options: { both?: boolean; fingers?: boolean; fifths?: number; sequence?: string[] } = {}) {
+function source(options: { both?: boolean; fingers?: boolean; printed?: (number | null)[]; printedStaff?: number; fifths?: number; sequence?: string[] } = {}) {
   const sequence = options.sequence ?? ['C', 'D', 'E', 'F', 'G', 'F', 'E', 'D'];
-  const notes = (staff: number) => sequence.map(step => {
+  const notes = (staff: number) => sequence.map((step, i) => {
     const position = 'CDEFG'.indexOf(step);
-    const finger = staff === 1 ? position + 1 : 5 - position;
-    return `<note><pitch><step>${step}</step>${step === 'F' && options.fifths === 1 ? '<alter>1</alter>' : ''}<octave>${staff === 1 ? 4 : 3}</octave></pitch><duration>1</duration><voice>${staff}</voice><type>16th</type><staff>${staff}</staff>${options.fingers ? `<notations><technical><fingering>${finger}</fingering></technical></notations>` : ''}</note>`;
+    const finger = options.printed && (!options.printedStaff || options.printedStaff === staff)
+      ? options.printed[i] : options.fingers ? (staff === 1 ? position + 1 : 5 - position) : null;
+    return `<note><pitch><step>${step}</step>${step === 'F' && options.fifths === 1 ? '<alter>1</alter>' : ''}<octave>${staff === 1 ? 4 : 3}</octave></pitch><duration>1</duration><voice>${staff}</voice><type>16th</type><staff>${staff}</staff>${finger ? `<notations><technical><fingering>${finger}</fingering></technical></notations>` : ''}</note>`;
   }).join('');
   return `<score-partwise version="4.0"><part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list><part id="P1"><measure number="1"><attributes><divisions>4</divisions><key><fifths>${options.fifths ?? 0}</fifths></key><time><beats>2</beats><beat-type>2</beat-type></time><staves>2</staves></attributes>${notes(1)}${options.both ? `<backup><duration>${sequence.length}</duration></backup>${notes(2)}` : ''}</measure></part></score-partwise>`;
 }
@@ -139,23 +141,84 @@ describe('Czerny No. 1 exact teaching rules', () => {
     const prepared = (analyze.mock.calls as unknown as Array<[string, AnalysisInput]>)[0][1];
     expect(prepared.czerny1Practice!.rules).toBe(rules);
     expect(prepared.octavePractice).toBeNull();
-    const pairs = both ? 6 : 3;
-    for (let i = 1; i < pairs; i++) {
+    const exerciseCount = both ? 18 : 9; // Natural five-finger position, with no thumb crossing.
+    const sets = Math.ceil(exerciseCount / 2);
+    for (let i = 1; i < sets; i++) {
+      expect(result.hasMoreExercises).toBe(true);
       const previousAnalysisId = result.analysisId;
       result = await service.analyze({ ...request, previousAnalysisId });
       expect(await service.analyze({ ...request, previousAnalysisId })).toEqual(result);
     }
-    expect(result.exerciseSets).toHaveLength(pairs);
-    expect(new Set(result.exerciseSets.flatMap(s => s.exercises.map(e => e.title))).size).toBe(pairs * 2);
+    expect(result.exerciseSets).toHaveLength(sets);
+    expect(result.exercises).toHaveLength(both ? 2 : 1);
+    expect(new Set(result.exerciseSets.flatMap(s => s.exercises.map(e => e.title))).size).toBe(exerciseCount);
+    expect(result.hasMoreExercises).toBe(false);
+    expect(await service.analyze({ ...request, previousAnalysisId: result.analysisId })).toEqual(result);
     expect(analyze).toHaveBeenCalledTimes(1);
-    await expect(service.analyze({ ...request, previousAnalysisId: result.analysisId })).rejects.toMatchObject({ code: 'PRACTICE_METHODS_EXHAUSTED' });
-    expect(result.exerciseSets).toHaveLength(pairs);
   });
 
   it('rejects unrelated AI notation rather than silently falling back to generic exercises', async () => {
     const service = new OpenAIService({ apiKey: 'test', model: 'test', transport: { probe: async () => {}, analyze: async () => ({ analysis, exercises: [] }) } });
     await expect(service.analyze(input())).rejects.toMatchObject({ code: 'OPENAI_INVALID_RESPONSE' });
   });
+});
+
+describe('additional No. 1 scale methods', () => {
+  const crossing = 'scale-thumb-crossing';
+  it.each([
+    ['right', ['D','E','F','G'], [2,3,1,2]],
+    ['right', ['G','F','E','D'], [2,1,3,2]],
+    ['left', ['D','E','F','G'], [2,1,3,2]],
+    ['left', ['G','F','E','D'], [2,3,1,2]],
+  ] as const)('isolates the printed %s crossing in %j', (hand, sequence, printed) => {
+    const ctx = context({ both: true, fingers: true, sequence, printed, printedStaff: hand === 'right' ? 1 : 2 });
+    const passage = ctx.passages.find(p => p.hand === hand)!;
+    expect(passage.thumbCrossings).toEqual([1]);
+    expect(czerny1ExerciseCandidates(ctx).filter(c => c.methodId.startsWith(crossing)).map(c => c.methodId))
+      .toEqual([`${crossing}:${passage.id}`]);
+    const xml = generateCzerny1Exercise(crossing, passage).musicXml;
+    validateExerciseRhythm(xml);
+    const notes = events(xml, 0);
+    expect(notes.filter(n => n.pitch).map(finger)).toEqual([printed[1], printed[2], printed[1], printed[2]]);
+    expect(notes.filter(n => n.pitch).map(n => (n.pitch as { step: string }).step))
+      .toEqual([sequence[1], sequence[2], sequence[1], sequence[2]]);
+    expect(notes[2].rest).toBeTruthy();
+  });
+
+  it.each([[2,3,4,5], [2,null,1,2], [null,null,null,null]])('rejects a crossing without two supporting printed fingers (%j)', (...printed) => {
+    const ctx = context({ sequence: ['D','E','F','G'], printed });
+    expect(ctx.passages[0].thumbCrossings).toEqual([]);
+    expect(czerny1ExerciseCandidates(ctx).some(c => c.methodId.startsWith(crossing))).toBe(false);
+    expect(() => generateCzerny1Exercise(crossing, ctx.passages[0])).toThrow(/fingered thumb crossing/);
+  });
+
+  it.each(['scale-dotted-rhythm-variations', 'scale-shifting-accents', 'scale-legato-and-staccato'])(
+    'preserves the entire fingered scale and the notated changes across barlines for %s', id => {
+      const passage = context({ sequence: ['C','D','E','F','G','F','E','D','C','D','E'], fingers: true, fifths: 1 }).passages[0];
+      const xml = generateCzerny1Exercise(id, passage).musicXml;
+      validateExerciseRhythm(xml);
+      expect(xml).toContain('<fifths>1</fifths>');
+      const passes = id === 'scale-shifting-accents' ? 3 : 2;
+      expect(xml.match(/<measure\b/g)).toHaveLength(passes * 2);
+      for (let pass = 0; pass < passes; pass++) {
+        const notes = [2 * pass, 2 * pass + 1].flatMap(bar => events(xml, bar)).filter(n => n.pitch);
+        expect(notes.map(finger)).toEqual(passage.notes.map(n => n.finger));
+        expect(notes.map(n => n.pitch)).toEqual(passage.notes.map(n => n.pitch));
+        notes.forEach((note, i) => {
+          if (id === 'scale-dotted-rhythm-variations') {
+            const long = i % 2 === pass;
+            expect([note.type, note.dots ?? 0, note.durationQuarterNotes]).toEqual(long ? ['eighth', 1, 0.75] : ['16th', 0, 0.25]);
+          } else if (id === 'scale-shifting-accents') {
+            expect(marks(note)).toEqual(i % 3 === pass ? ['accent'] : []);
+          } else {
+            expect(marks(note)).toEqual(pass === 1 ? ['staccato'] : []);
+            const end = i === 0 ? 'start' : i === notes.length - 1 ? 'stop' : undefined;
+            if (pass === 0 && end) expect(note.slurs).toMatchObject([{ attributes: { type: end } }]);
+            else expect(note.slurs).toBeUndefined();
+          }
+        });
+      }
+    });
 });
 
 describe('Personalized Czerny No. 1 exercises', () => {
@@ -217,12 +280,50 @@ describe('Personalized Czerny No. 1 exercises', () => {
     const analyze = personalizedTransport();
     const service = new OpenAIService({ apiKey: 'test', model: 'test', transport: { probe: async () => {}, analyze } });
     const request = { ...input(), difficulty };
-    const first = await service.analyze(request);
-    const second = await service.analyze({ ...request, previousAnalysisId: first.analysisId });
+    let last = await service.analyze(request);
+    for (let i = 1; i < 4; i++) {
+      expect(last.hasMoreExercises).toBe(true);
+      last = await service.analyze({ ...request, previousAnalysisId: last.analysisId });
+    }
     for (const [, prepared] of analyze.mock.calls) {
       expect(prepared.ruleChoice!.candidates.some(c => /High Lift|Repeated Three-Finger/.test(c.exercise.title))).toBe(false);
     }
-    await expect(service.analyze({ ...request, previousAnalysisId: second.analysisId })).rejects.toMatchObject({ code: 'PRACTICE_METHODS_EXHAUSTED' });
+    expect(last.exerciseSets.map(set => set.exercises.length)).toEqual([2, 2, 2, 1]);
+    expect(last.hasMoreExercises).toBe(false);
+    expect(await service.analyze({ ...request, previousAnalysisId: last.analysisId })).toEqual(last);
+    expect(analyze).toHaveBeenCalledTimes(4);
+  });
+
+  it('returns the last safe preset with its personalized advice and leaves history intact after an invalid response', async () => {
+    const options = { sequence: ['C', 'D', 'E', 'F', 'G'], fifths: 1 };
+    const request = { ...input(options), difficulty: { kind: 'tension' as const } };
+    const analyze = personalizedTransport();
+    const service = new OpenAIService({ apiKey: 'test', model: 'test', transport: { probe: async () => {}, analyze } });
+    const first = await service.analyze(request);
+    expect(first.exercises).toHaveLength(2);
+    expect(first.hasMoreExercises).toBe(true);
+    const second = await service.analyze({ ...request, previousAnalysisId: first.analysisId });
+    const third = await service.analyze({ ...request, previousAnalysisId: second.analysisId });
+    const next = { ...request, previousAnalysisId: third.analysisId };
+    const lastMethod = rules.additionalExercises.methods[3];
+    const passage = context(options).passages[0];
+    const candidateId = `${lastMethod.id}:${passage.id}`;
+    const explanationSentences = ['Changing the release develops control with a relaxed hand.', 'Practice the two touches slowly and stop if your hand hurts.'];
+    const finalChoice = { candidateId, explanationSentences };
+    for (const invalid of [[finalChoice, finalChoice], [{ ...finalChoice, candidateId: 'unavailable' }]]) {
+      analyze.mockResolvedValueOnce({ analysis, exercises: invalid });
+      await expect(service.analyze(next)).rejects.toMatchObject({ code: 'OPENAI_INVALID_RESPONSE' });
+    }
+    analyze.mockResolvedValueOnce({ analysis, exercises: [finalChoice] });
+    const last = await service.analyze(next);
+    expect(analyze.mock.calls.at(-1)![1].ruleChoice!.candidates.map(c => c.id)).toEqual([candidateId]);
+    expect(last.exercises).toEqual([{ ...generateCzerny1Exercise(lastMethod.id, passage), explanationSentences }]);
+    expect(last.exerciseSets.map(set => set.exercises.length)).toEqual([2, 2, 2, 1]);
+    expect(last.exerciseSets[0]).toEqual(first.exerciseSets[0]);
+    expect(last.hasMoreExercises).toBe(false);
+    expect(await service.analyze(next)).toEqual(last);
+    expect(await service.analyze({ ...request, previousAnalysisId: last.analysisId })).toEqual(last);
+    expect(analyze).toHaveBeenCalledTimes(6);
   });
 
   it('rejects invalid candidate choices without consuming the previous history', async () => {

@@ -161,7 +161,7 @@ export function PracticeAssistant({
             <LoaderCircle aria-hidden="true" className="mt-0.5 size-4 shrink-0 animate-spin" />
             <div>
               <p className="text-xs font-semibold">{loadingMoreExercises ? 'Finding new exercises for' : 'Analyzing'} {selectionLabel(loadingMeasure).toLowerCase()}</p>
-              <p className="mt-0.5 text-[11px] leading-4 text-sage-700">{loadingMoreExercises ? 'Your current exercises stay visible while the next pair is prepared.' : 'Your feedback and exercises will appear here when they are ready.'}</p>
+              <p className="mt-0.5 text-[11px] leading-4 text-sage-700">{loadingMoreExercises ? 'Your current exercises stay visible while the next set is prepared.' : 'Your feedback and exercises will appear here when they are ready.'}</p>
             </div>
           </div>
         )}
@@ -206,21 +206,25 @@ export function PracticeAssistant({
                   ))}
                 </ol>
                 {analysis.exerciseSets.length === 0 && (
-                  <p role="status" className="rounded-xl bg-slate-50 p-4 text-sm text-slate-500">Exercises cleared from view. Your next set will use new practice patterns.</p>
+                  <p role="status" className="rounded-xl bg-slate-50 p-4 text-sm text-slate-500">Exercises cleared from view.{analysis.hasMoreExercises && ' Your next set will use new practice patterns.'}</p>
                 )}
-                <button
-                  type="button"
-                  data-preserve-measure-selection
-                  onClick={onMoreExercises}
-                  disabled={Boolean(loadingMeasure) || !canRequestMore}
-                  className="inline-flex min-h-11 w-full items-center justify-center gap-2 rounded-xl bg-sage-700 px-4 text-sm font-semibold text-white transition hover:bg-sage-800 disabled:cursor-wait disabled:opacity-60"
-                >
-                  {loadingMoreExercises
-                    ? <LoaderCircle aria-hidden="true" className="size-4 animate-spin" />
-                    : <RefreshCw aria-hidden="true" className="size-4" />}
-                  {loadingMoreExercises ? 'Preparing new exercises…' : analysis.exerciseSets.length === 0 ? 'Generate Exercises' : 'Give More Exercises'}
-                </button>
-                <p className="text-center text-[11px] leading-4 text-slate-500">Add a new set of two exercises for {selectionLabel(analysis.measures).toLowerCase()}.</p>
+                {analysis.hasMoreExercises && (
+                  <>
+                    <button
+                      type="button"
+                      data-preserve-measure-selection
+                      onClick={onMoreExercises}
+                      disabled={Boolean(loadingMeasure) || !canRequestMore}
+                      className="inline-flex min-h-11 w-full items-center justify-center gap-2 rounded-xl bg-sage-700 px-4 text-sm font-semibold text-white transition hover:bg-sage-800 disabled:cursor-wait disabled:opacity-60"
+                    >
+                      {loadingMoreExercises
+                        ? <LoaderCircle aria-hidden="true" className="size-4 animate-spin" />
+                        : <RefreshCw aria-hidden="true" className="size-4" />}
+                      {loadingMoreExercises ? 'Preparing new exercises…' : analysis.exerciseSets.length === 0 ? 'Generate Exercises' : 'Give More Exercises'}
+                    </button>
+                    <p className="text-center text-[11px] leading-4 text-slate-500">Add the next set of exercises for {selectionLabel(analysis.measures).toLowerCase()}.</p>
+                  </>
+                )}
                 <button
                   type="button"
                   data-preserve-measure-selection

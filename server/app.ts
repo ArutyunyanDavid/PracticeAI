@@ -206,6 +206,7 @@ export function createApp(options: AppOptions) {
             analysis: generated.analysis,
             exercises: generated.exercises,
             exerciseSets: generated.exerciseSets,
+            hasMoreExercises: generated.hasMoreExercises,
             model: ai.model,
             reasoningEffort: ai.reasoningEffort,
             generatedAt: new Date().toISOString(),

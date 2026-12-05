@@ -7,6 +7,7 @@ import type { GeneratedPracticeExercise } from './exercise-musicxml.js';
 import { extractMeasureForAnalysis } from './measure.js';
 import type { ExtractedMeasure } from './measure.js';
 import { assertMusicXml, escapeXml } from './xml.js';
+import { AdditionalScaleMethods, generateAdditionalScaleExercise } from './czerny1-additional.js';
 
 const Articulation = z.object({
   type: z.enum(['none', 'accent', 'staccato', 'tenuto']),
@@ -47,6 +48,7 @@ const RulesSchema = z.object({
     displayFingerNumbers: z.literal(true),
   }).passthrough(),
   methods: z.array(Method).length(6),
+  additionalExercises: z.object({ methods: AdditionalScaleMethods }),
 }).passthrough().superRefine((rules, ctx) => {
   const invalidPatterns = rules.methods.some((method, index) => (
     method.exerciseNumber !== index + 1
@@ -78,6 +80,7 @@ export interface Czerny1Passage {
   notes: SourceNote[];
   fingerPitches: Record<number, Pitch>;
   fingeringsDerived: boolean;
+  thumbCrossings: number[];
 }
 export interface Czerny1Context { rules: typeof RULES; passages: Czerny1Passage[] }
 const steps = 'CDEFGAB';
@@ -161,6 +164,13 @@ export function detectCzerny1Passage(filename: string, measure: ExtractedMeasure
             ...(typeof key?.mode === 'string' ? { mode: key.mode } : {}),
             fingerPitches,
             fingeringsDerived: notes.some(n => n.finger === undefined),
+            // Check printed fingers before filling gaps from the five-finger position.
+            thumbCrossings: notes.flatMap((note, i) => {
+              const next = notes[i + 1];
+              if (!note.finger || !next?.finger || (note.finger !== 1 && next.finger !== 1)) return [];
+              const direction = Math.sign(midi(next.pitch) - midi(note.pitch));
+              return direction * Math.sign(next.finger - note.finger) === (hand === 'right' ? -1 : 1) ? [i] : [];
+            }),
             notes: notes.map(note => {
               const assigned = Object.entries(fingerPitches).find(([, pitch]) => samePitch(pitch, note.pitch));
               return { ...note, finger: note.finger ?? (assigned ? Number(assigned[0]) : undefined) };
@@ -210,6 +220,8 @@ function supportsFourthFinger(passage: Czerny1Passage): boolean {
 }
 
 export function generateCzerny1Exercise(methodId: string, passage: Czerny1Passage): GeneratedPracticeExercise {
+  const additional = RULES.additionalExercises.methods.find(method => method.id === methodId);
+  if (additional) return generateAdditionalScaleExercise(additional, passage);
   const method = RULES.methods.find(method => method.id === methodId);
   if (!method) throw new AppError(500, 'CZERNY1_INVALID_METHOD', 'Unknown Czerny No. 1 practice method.');
   if (method.exerciseNumber <= 2 && !supportsFourthFinger(passage)) {
@@ -279,11 +291,12 @@ export function generateCzerny1Exercise(methodId: string, passage: Czerny1Passag
 
 /** Keep exercise four first, and keep each hand in its own notation viewer. */
 export function czerny1ExerciseCandidates(context: Czerny1Context): Array<{ methodId: string; exercise: GeneratedPracticeExercise }> {
-  const methods = [...RULES.methods].sort((a, b) => (
+  const methods = [...RULES.methods, ...RULES.additionalExercises.methods].sort((a, b) => (
     a.exerciseNumber === 4 ? -1 : b.exerciseNumber === 4 ? 1 : a.exerciseNumber - b.exerciseNumber
   ));
   return methods.flatMap(method => context.passages.flatMap(passage => {
     if (method.exerciseNumber <= 2 && !supportsFourthFinger(passage)) return [];
+    if (method.id === 'scale-thumb-crossing' && !passage.thumbCrossings.length) return [];
     return [{ methodId: `${method.id}:${passage.id}`, exercise: generateCzerny1Exercise(method.id, passage) }];
   }));
 }

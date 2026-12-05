@@ -575,6 +575,54 @@
       ]
     }
   ],
+  "additionalExercises": {
+    "methods": [
+      {
+        "id": "scale-dotted-rhythm-variations",
+        "exerciseNumber": 7,
+        "title": "Dotted-Rhythm Variations",
+        "sourceInstructions": "Keep the complete scale passage and its fingering. Alternate dotted eighths and sixteenths, then reverse the rhythm.",
+        "passes": ["Long then short", "Short then long"],
+        "explanationSentences": [
+          "Changing which note lasts longer develops control of each pair of notes.",
+          "Keep a steady pulse as you reverse the long and short notes in the second pass."
+        ]
+      },
+      {
+        "id": "scale-shifting-accents",
+        "exerciseNumber": 8,
+        "title": "Shifting Accents",
+        "sourceInstructions": "Keep the scale passage in eighth notes. Accent every third note, beginning on the first, second and third note in successive passes.",
+        "passes": ["Accent from note one", "Accent from note two", "Accent from note three"],
+        "explanationSentences": [
+          "Shifting the accent develops an even touch between different fingers.",
+          "Play the marked note a little more firmly while keeping all three notes evenly spaced."
+        ]
+      },
+      {
+        "id": "scale-thumb-crossing",
+        "exerciseNumber": 9,
+        "title": "Thumb Crossing",
+        "sourceInstructions": "Use only adjacent source notes with printed fingerings that show the thumb passing under or another finger passing over it. Play each crossing pair twice with a short rest between attempts.",
+        "passes": ["Prepare the thumb crossing"],
+        "explanationSentences": [
+          "Isolating the crossing helps keep the change of hand position even.",
+          "Play the two marked fingers in order, then release and reset during the rest."
+        ]
+      },
+      {
+        "id": "scale-legato-and-staccato",
+        "exerciseNumber": 10,
+        "title": "Legato and Staccato",
+        "sourceInstructions": "Play the full passage under a legato slur, then repeat the same notes lightly staccato. Retain the original fingering in both passes.",
+        "passes": ["Legato", "Light staccato"],
+        "explanationSentences": [
+          "Contrasting connected and detached notes develops control of the release.",
+          "Connect the first pass smoothly, then release each note lightly with the same fingering."
+        ]
+      }
+    ]
+  },
   "implementationNotes": {
     "origin": "Application integration notes, separate from the revised user instructions.",
     "methodSelection": "The instructions define six methods. Exercise 4 must always be generated for a selected scale passage; the overall number of other methods selected per request is unspecified.",
