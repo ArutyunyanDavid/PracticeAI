@@ -540,9 +540,9 @@ describe('octave passage detection and generation', () => {
       const attacks = events.filter((event) => eventPitch(event) && !event.chord);
       expect(events).toHaveLength(16);
       expect(events.every((event) => event.type === 'eighth' && event.durationQuarterNotes === 0.5)).toBe(true);
-      expect(attacks.map(eventArticulation)).toEqual([
-        'accent', null, null, null, 'accent', null, null, null,
-      ]);
+      expect(attacks.map(eventArticulation)).toEqual(measureIndex === 0
+        ? ['accent', null, null, null, 'accent', null, null, null]
+        : [null, 'accent', null, null, null, 'accent', null, null]);
     }
     expect((exercises[0].musicXml.match(/<fifths>1<\/fifths>/g) ?? [])).toHaveLength(2);
 
@@ -617,18 +617,20 @@ describe('octave passage detection and generation', () => {
     const exercises = generateOctavePracticeExercises(measure, context);
     expect(exercises[0].title).toBe('Right Hand Expanding Five-Note Pattern');
     expect(exercises[1].title).toBe('Right Hand Alternating Accent Octaves');
-    expect(musicXmlMeasureCount(exercises[0].musicXml)).toBe(5);
+    expect(musicXmlMeasureCount(exercises[0].musicXml)).toBe(2);
     expect(musicXmlMeasureCount(exercises[1].musicXml)).toBe(2);
 
-    const expansionFive = noteEvents(exercises[0].musicXml, 3)
-      .filter((event) => eventPitch(event) && !event.chord)
-      .slice(0, 5)
-      .map((event) => [eventPitch(event)?.step, eventPitch(event)?.alter ?? 0]);
+    const expansionNotes = [0, 1].map(bar => noteEvents(exercises[0].musicXml, bar)
+      .filter(event => eventPitch(event) && !event.chord)
+      .map(event => [eventPitch(event)?.step, eventPitch(event)?.alter ?? 0]));
     const accentFive = noteEvents(exercises[1].musicXml, 0)
       .filter((event) => eventPitch(event) && !event.chord)
       .slice(0, 5)
       .map((event) => [eventPitch(event)?.step, eventPitch(event)?.alter ?? 0]);
-    expect(expansionFive).toEqual(expectedFive);
+    expect(expansionNotes).toEqual([
+      [0, 1, 0, 1].map(i => expectedFive[i]),
+      [0, 1, 2, 1, 0].map(i => expectedFive[i]),
+    ]);
     expect(accentFive).toEqual(expectedFive);
     for (const exercise of exercises) {
       expect(exercise.musicXml).toContain(`<fifths>${fifths}</fifths>`);
@@ -642,6 +644,77 @@ describe('octave passage detection and generation', () => {
       'Play each pattern as fast and correctly as possible to build endurance.',
     );
     expectSafeExercises(exercises);
+  });
+
+  it('expands the first written octaves of each hand, retaining jumps, accidentals, repetitions and the return trip', () => {
+    const right: PitchSpec[] = [
+      { step: 'G', octave: 4 }, { step: 'E', alter: -1, octave: 4 }, { step: 'F', alter: 1, octave: 4 },
+      { step: 'F', alter: 1, octave: 4 }, { step: 'B', octave: 3 }, { step: 'A', octave: 3 },
+    ];
+    const left: PitchSpec[] = [{ step: 'C', octave: 3 }, { step: 'A', octave: 2 }];
+    const rightAttacks = right.map(lower => ({ lower }));
+    // The first octave precedes a non-octave chord and the longer run used for classification.
+    const nonOctave: AttackSpec = { lower: { step: 'C', octave: 4 }, upper: { step: 'E', octave: 4 } };
+    const measure = extractMeasureForAnalysis(octaveScore(
+      [rightAttacks[0], nonOctave, ...rightAttacks.slice(1)], left.map(lower => ({ lower })),
+    ), 0);
+    const context = contextWithMethods(detectOctavePassage(measure, { scoreFilename: 'Czerny_etude_49.mscz' }),
+      'octave-expanding-five-note-pattern', 'octave-separate-finger-lines');
+    expect(context.sequences[0].attacks[0].lower.step).toBe('E');
+    expect(octavePracticePromptSummary(context).handSequences).toMatchObject([
+      { openingOctavesForExpansion: right.slice(0, 5).map(lower => ({ lower })) }, { hand: 'left' },
+    ]);
+    const xml = generateOctavePracticeExercise('octave-expanding-five-note-pattern', measure, context).musicXml;
+    validateExerciseRhythm(xml);
+    expect(musicXmlMeasureCount(xml)).toBe(6);
+    const passes = [
+      { bars: [0], source: right, positions: [1, 2, 1, 2] },
+      { bars: [1], source: right, positions: [1, 2, 3, 2, 1] },
+      { bars: [2], source: right, positions: [1, 2, 3, 4, 3, 2, 1] },
+      { bars: [3, 4], source: right, positions: [1, 2, 3, 4, 5, 4, 3, 2, 1] },
+      { bars: [5], source: left, positions: [1, 2, 1, 2] },
+    ];
+    for (const { bars, source, positions } of passes) {
+      const notes = bars.flatMap(bar => noteEvents(xml, bar)).filter(note => note.pitch);
+      expect(notes).toHaveLength(2 * positions.length);
+      positions.forEach((position, i) => {
+        const pitch = source[position - 1];
+        const [lower, upper] = notes.slice(2 * i, 2 * i + 2);
+        const spelledPitches = [lower, upper].map(note => {
+          const value = eventPitch(note)!;
+          return [value.step, value.alter ?? 0, value.octave];
+        });
+        expect(spelledPitches).toEqual([
+          [pitch.step, pitch.alter ?? 0, pitch.octave],
+          [pitch.step, pitch.alter ?? 0, pitch.octave + 1],
+        ]);
+        expect([Boolean(lower.chord), upper.chord]).toEqual([false, true]);
+        const outer = pitch.alter ? '4' : '5';
+        expect([eventFingering(lower), eventFingering(upper)]).toEqual(source === right ? ['1', outer] : [outer, '1']);
+      });
+    }
+  });
+
+  it.each(['Czerny_etude_49.mscz', 'Czerny_etude_50.mscz'])('shifts the accents across 2/4 barlines in each hand for %s', scoreFilename => {
+    const score = octaveScore(pitches(['G','F','E','D'], 5), pitches(['C','D','E'], 3))
+      .replace('<beats>4</beats>', '<beats>2</beats>');
+    const measure = extractMeasureForAnalysis(score, 0);
+    const context = detectOctavePassage(measure, { scoreFilename })!;
+    const xml = generateOctavePracticeExercise('octave-five-note-alternating-accents', measure, context).musicXml;
+    validateExerciseRhythm(xml);
+    expect(musicXmlMeasureCount(xml)).toBe(8);
+    for (const firstBar of [0, 4]) {
+      const [first, second] = [firstBar, firstBar + 2].map(start =>
+        [...noteEvents(xml, start), ...noteEvents(xml, start + 1)].filter(event => event.pitch));
+      const notation = (notes: typeof first) => notes.map(n =>
+        [eventPitch(n), eventFingering(n), n.chord, n.durationQuarterNotes, n.onsetQuarterNotes]);
+      expect(second).toHaveLength(16);
+      expect(notation(second)).toEqual(notation(first));
+      const accented = (notes: typeof first) => notes.filter(n => !n.chord)
+        .flatMap((n, i) => eventArticulation(n) === 'accent' ? [i + 1] : []);
+      expect(accented(first)).toEqual([1, 5]);
+      expect(accented(second)).toEqual([2, 6]);
+    }
   });
 
   it('engraves separate and dotted drills for short jumps with correct RH/LH black-key fingering', () => {
@@ -784,7 +857,7 @@ describe('octave passage detection and generation', () => {
       'octave-five-note-alternating-accents',
     );
     const runExercises = generateOctavePracticeExercises(runMeasure, runContext);
-    expect(musicXmlMeasureCount(runExercises[0].musicXml)).toBe(10);
+    expect(musicXmlMeasureCount(runExercises[0].musicXml)).toBe(4);
     expect(musicXmlMeasureCount(runExercises[1].musicXml)).toBe(4);
     for (const exercise of runExercises) {
       expect(exercise.musicXml).not.toContain('<staves>2</staves>');

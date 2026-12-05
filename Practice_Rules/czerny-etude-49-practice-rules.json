@@ -130,7 +130,7 @@
       "title": "Expanding Five-Note Pattern",
       "instructions": [
         "This exercise develops coordination and endurance as the octave pattern gradually grows.",
-        "Build from two to five notes, increasing speed only while your hand stays relaxed and the notes remain accurate."
+        "Start with the first two octaves and add the next written octave when available, keeping your hand relaxed."
       ],
       "applicability": {
         "patterns": ["runs", "jumps", "repeated", "long-mixed"],
@@ -145,10 +145,11 @@
         "passes": ["two-note", "three-note", "four-note", "five-note"],
         "noteType": "eighth",
         "preserveOriginalRhythm": false,
-        "startingPitch": "lowest-source-octave-position",
+        "startingPitch": "first-source-octave-position",
+        "omitPatternsWithMissingPositions": true,
         "followOriginalKeySignature": true,
         "keepFullOctaves": true,
-        "scaleDegreePatterns": [
+        "sourceOctavePositionPatterns": [
           [1, 2, 1, 2],
           [1, 2, 3, 2, 1],
           [1, 2, 3, 4, 3, 2, 1],
@@ -163,7 +164,7 @@
       "title": "Alternating Accent Octaves",
       "instructions": [
         "This exercise develops control of octave accents within a steady five-note pattern.",
-        "Keep the five-note pattern even, accenting the lowest and highest notes on beats one and three."
+        "Accent the first and fifth notes in pattern one, then the second and sixth in pattern two."
       ],
       "applicability": {
         "patterns": ["runs"],
@@ -185,8 +186,7 @@
         "expandToFiveNotesWhenSourceIsShorter": true,
         "keepFullOctaves": true,
         "scaleDegreePatternPerMeasure": [1, 2, 3, 4, 5, 4, 3, 2],
-        "accentEventIndexesPerMeasure": [0, 4],
-        "accentBeatsPerMeasure": [1, 3],
+        "accentEventIndexesPerPass": [[0, 4], [1, 5]],
         "directionAboveExercise": "Play each pattern as fast and correctly as possible to build endurance."
       }
     },

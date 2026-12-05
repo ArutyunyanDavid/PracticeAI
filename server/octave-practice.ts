@@ -72,6 +72,8 @@ export interface OctaveHandSequence {
   sourceStaff: 1 | 2;
   voice: string;
   attacks: OctaveAttack[];
+  /** All octave attacks in this staff and voice, including those outside the classified run. */
+  measureAttacks: OctaveAttack[];
   pattern: OctavePattern;
   repeatedTransitions: number;
   jumpTransitions: number;
@@ -329,7 +331,7 @@ function bestSequencesForPart(part: ExtractedMeasurePart): OctaveHandSequence[] 
   }
 
   const candidates: OctaveHandSequence[] = [];
-  const addCandidate = (sequenceAttacks: OctaveAttack[]) => {
+  const addCandidate = (sequenceAttacks: OctaveAttack[], measureAttacks: OctaveAttack[]) => {
     const classification = sequencePattern(sequenceAttacks);
     if (!classification.pattern) return;
     candidates.push({
@@ -337,24 +339,25 @@ function bestSequencesForPart(part: ExtractedMeasurePart): OctaveHandSequence[] 
       sourceStaff: sequenceAttacks[0].sourceStaff,
       voice: sequenceAttacks[0].voice,
       attacks: sequenceAttacks,
+      measureAttacks,
       pattern: classification.pattern,
       repeatedTransitions: classification.repeatedTransitions,
       jumpTransitions: classification.jumpTransitions,
     });
   };
-  for (const sequenceAttacks of byVoice.values()) {
+  for (const measureAttacks of byVoice.values()) {
     let consecutive: OctaveAttack[] = [];
-    for (const attack of sequenceAttacks) {
+    for (const attack of measureAttacks) {
       if (
         consecutive.length > 0
         && attack.sourceOrdinal !== consecutive[consecutive.length - 1].sourceOrdinal + 1
       ) {
-        addCandidate(consecutive);
+        addCandidate(consecutive, measureAttacks);
         consecutive = [];
       }
       consecutive.push(attack);
     }
-    if (consecutive.length > 0) addCandidate(consecutive);
+    if (consecutive.length > 0) addCandidate(consecutive, measureAttacks);
   }
 
   return HandSchema.options.flatMap((hand) => {
@@ -432,6 +435,11 @@ export function detectOctavePassage(
 
 export function octavePracticePromptSummary(context: OctavePracticeContext): Record<string, unknown> {
   const attackCount = Math.min(...context.sequences.map((sequence) => sequence.attacks.length));
+  const describeAttack = (attack: OctaveAttack) => ({
+    onsetQuarterNotes: attack.onsetQuarterNotes,
+    lower: { step: attack.lower.step, alter: attack.lower.alter, octave: attack.lower.octave },
+    upper: { step: attack.upper.step, alter: attack.upper.alter, octave: attack.upper.octave },
+  });
   return {
     rulesVersion: context.rulesVersion,
     detectedPattern: context.pattern,
@@ -443,11 +451,9 @@ export function octavePracticePromptSummary(context: OctavePracticeContext): Rec
       pattern: sequence.pattern,
       repeatedTransitions: sequence.repeatedTransitions,
       jumpTransitions: sequence.jumpTransitions,
-      octavePitches: sequence.attacks.map((attack) => ({
-        onsetQuarterNotes: attack.onsetQuarterNotes,
-        lower: { step: attack.lower.step, alter: attack.lower.alter, octave: attack.lower.octave },
-        upper: { step: attack.upper.step, alter: attack.upper.alter, octave: attack.upper.octave },
-      })),
+      octavePitches: sequence.attacks.map(describeAttack),
+      ...(context.selectedMethods.includes('octave-expanding-five-note-pattern') && sequence.measureAttacks.length !== sequence.attacks.length
+        ? { openingOctavesForExpansion: sequence.measureAttacks.slice(0, 5).map(describeAttack) } : {}),
     })),
     trustedTeachingReference: octaveSelectionPromptSummary(
       context.pattern,
@@ -895,28 +901,27 @@ function dottedRhythmMeasures(context: OctavePracticeContext): DrillMeasure[] {
   ];
 }
 
-function expandingPatternMeasures(
-  context: OctavePracticeContext,
-  sourceMeasure: ExtractedMeasure,
-): DrillMeasure[] {
+function sourceOctaveExpansions(context: OctavePracticeContext) {
   const method = getOctaveMethod('octave-expanding-five-note-pattern');
   if (method.id !== 'octave-expanding-five-note-pattern') throw invalidOctaveExercise();
-  const measures: DrillMeasure[] = [];
-  for (const sequence of [...context.sequences].sort((first, second) => first.sourceStaff - second.sourceStaff)) {
-    const scale = fiveNoteScale(sequence, sourceMeasure, context.partId);
-    method.notation.scaleDegreePatterns.forEach((degrees, patternIndex) => {
-      const events = degrees.map((degree, eventIndex) => (
-        octaveEvent(scale[degree - 1], sequence.hand, eventIndex * EIGHTH.ticks)
-      ));
-      measures.push(oneHandMeasure(
-        sequence,
-        `${handTitle([sequence.hand])} ${patternIndex + 2}-note expansion`,
-        events,
-        measures.length === 0 ? [OCTAVE_RULES.wording.enduranceDirection] : [],
-      ));
-    });
-  }
-  return measures;
+  return displayedStaves(context).flatMap(({ sequence }) =>
+    method.notation.sourceOctavePositionPatterns.flatMap(positions => {
+      const size = Math.max(...positions);
+      if (size > sequence.measureAttacks.length) return [];
+      return [{ sequence, size, attacks: positions.map(position => sequence.measureAttacks[position - 1]) }];
+    }));
+}
+
+function expandingPatternMeasures(context: OctavePracticeContext): DrillMeasure[] {
+  return sourceOctaveExpansions(context).map(({ sequence, size, attacks }, index) => oneHandMeasure(
+    sequence,
+    `${handTitle([sequence.hand])} ${size}-note expansion`,
+    attacks.map(({ lower, upper }, i) => ({
+      onsetTicks: i * EIGHTH.ticks, duration: EIGHTH, pitches: [lower, upper],
+      fingerings: octaveFingerings(sequence.hand, lower, upper),
+    })),
+    index === 0 ? [OCTAVE_RULES.wording.enduranceDirection] : [],
+  ));
 }
 
 function alternatingAccentMeasures(
@@ -925,11 +930,11 @@ function alternatingAccentMeasures(
 ): DrillMeasure[] {
   const method = getOctaveMethod('octave-five-note-alternating-accents');
   if (method.id !== 'octave-five-note-alternating-accents') throw invalidOctaveExercise();
-  const accentIndexes = new Set<number>(method.notation.accentEventIndexesPerMeasure);
   const measures: DrillMeasure[] = [];
   for (const sequence of [...context.sequences].sort((first, second) => first.sourceStaff - second.sourceStaff)) {
     const scale = fiveNoteScale(sequence, sourceMeasure, context.partId);
-    for (let repetition = 0; repetition < method.notation.measureCount; repetition += 1) {
+    method.notation.accentEventIndexesPerPass.forEach((indexes, repetition) => {
+      const accentIndexes = new Set<number>(indexes);
       const events = method.notation.scaleDegreePatternPerMeasure.map((degree, eventIndex) => (
         octaveEvent(
           scale[degree - 1],
@@ -944,7 +949,7 @@ function alternatingAccentMeasures(
         events,
         measures.length === 0 ? [OCTAVE_RULES.wording.enduranceDirection] : [],
       ));
-    }
+    });
   }
   return measures;
 }
@@ -1144,7 +1149,7 @@ function measuresForMethod(
     case 'octave-dotted-rhythm-variations':
       return dottedRhythmMeasures(context);
     case 'octave-expanding-five-note-pattern':
-      return expandingPatternMeasures(context, sourceMeasure);
+      return expandingPatternMeasures(context);
     case 'octave-five-note-alternating-accents':
       return alternatingAccentMeasures(context, sourceMeasure);
     case 'octave-progressive-groups-with-rests':
@@ -1668,30 +1673,40 @@ export function validateOctaveExerciseMusicXml(
           throw invalidOctaveExercise();
         }
         break;
-      case 'octave-expanding-five-note-pattern':
-        if (
-          measures.length !== context.sequences.length * 4
-          || events.some((event) => event.rest || event.pitches.length !== 2)
-          || !xml.includes(escapeXml(OCTAVE_RULES.wording.enduranceDirection))
-        ) {
+      case 'octave-expanding-five-note-pattern': {
+        const expansions = sourceOctaveExpansions(context);
+        const sameWrittenPitch = (pitch: OctavePitch, source: OctavePitch) =>
+          pitch.step === source.step && pitch.alter === source.alter && pitch.octave === source.octave;
+        if (measures.length !== expansions.length || !xml.includes(escapeXml(OCTAVE_RULES.wording.enduranceDirection))) {
           throw invalidOctaveExercise();
         }
+        expansions.forEach(({ sequence, attacks }, index) => {
+          const { staves } = measures[index];
+          if (staves.length !== 1 || staves[0].sourceStaff !== sequence.sourceStaff
+            || staves[0].events.length !== attacks.length
+            || staves[0].events.some((event, i) => event.rest || event.pitches.length !== 2
+              || !sameWrittenPitch(event.pitches[0], attacks[i].lower) || !sameWrittenPitch(event.pitches[1], attacks[i].upper))) {
+            throw invalidOctaveExercise();
+          }
+        });
         break;
-      case 'octave-five-note-alternating-accents':
-        if (
-          measures.length !== context.sequences.length * 2
-          || measures.some((measure) => measure.staves.some((staff) => (
-            staff.events.length !== 8
-            || staff.events.some((event) => event.rest || event.pitches.length !== 2)
-            || staff.events.some((event, index) => (
-              event.articulation !== ([0, 4].includes(index) ? 'accent' : undefined)
-            ))
-          )))
-          || !xml.includes(escapeXml(OCTAVE_RULES.wording.enduranceDirection))
-        ) {
+      }
+      case 'octave-five-note-alternating-accents': {
+        const method = getOctaveMethod(methodId);
+        if (method.id !== methodId || measures.length !== context.sequences.length * method.notation.measureCount
+          || !xml.includes(escapeXml(OCTAVE_RULES.wording.enduranceDirection))) {
           throw invalidOctaveExercise();
         }
+        measures.forEach(({ staves }, index) => {
+          const accents = new Set<number>(method.notation.accentEventIndexesPerPass[index % method.notation.measureCount]);
+          if (staves.length !== 1 || staves[0].events.length !== method.notation.scaleDegreePatternPerMeasure.length
+            || staves[0].events.some((event, i) => event.rest || event.pitches.length !== 2
+              || event.articulation !== (accents.has(i) ? 'accent' : undefined))) {
+            throw invalidOctaveExercise();
+          }
+        });
         break;
+      }
       case 'octave-progressive-groups-with-rests': {
         const attackCount = Math.min(...context.sequences.map((sequence) => sequence.attacks.length));
         const groupCount = Math.min(3, attackCount - 1);

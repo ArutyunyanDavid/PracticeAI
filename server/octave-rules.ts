@@ -155,10 +155,11 @@ const ExpandingPatternMethodSchema = z.object({
     ]),
     noteType: z.literal('eighth'),
     preserveOriginalRhythm: z.literal(false),
-    startingPitch: z.literal('lowest-source-octave-position'),
+    startingPitch: z.literal('first-source-octave-position'),
+    omitPatternsWithMissingPositions: z.literal(true),
     followOriginalKeySignature: z.literal(true),
     keepFullOctaves: z.literal(true),
-    scaleDegreePatterns: z.tuple([
+    sourceOctavePositionPatterns: z.tuple([
       z.tuple([z.literal(1), z.literal(2), z.literal(1), z.literal(2)]),
       z.tuple([z.literal(1), z.literal(2), z.literal(3), z.literal(2), z.literal(1)]),
       z.tuple([
@@ -199,8 +200,10 @@ const AlternatingAccentsMethodSchema = z.object({
       z.literal(1), z.literal(2), z.literal(3), z.literal(4),
       z.literal(5), z.literal(4), z.literal(3), z.literal(2),
     ]),
-    accentEventIndexesPerMeasure: z.tuple([z.literal(0), z.literal(4)]),
-    accentBeatsPerMeasure: z.tuple([z.literal(1), z.literal(3)]),
+    accentEventIndexesPerPass: z.tuple([
+      z.tuple([z.literal(0), z.literal(4)]),
+      z.tuple([z.literal(1), z.literal(5)]),
+    ]),
     directionAboveExercise: z.string().trim().min(10).max(240),
   }).strict(),
 }).strict();

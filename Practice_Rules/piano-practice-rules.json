@@ -189,7 +189,7 @@
           "title": "Expanding Five-Note Pattern",
           "instructions": [
             "This exercise develops coordination and endurance as the octave pattern gradually grows.",
-            "Build from two to five notes, increasing speed only while your hand stays relaxed and the notes remain accurate."
+            "Start with the first two octaves and add the next written octave when available, keeping your hand relaxed."
           ],
           "applicability": {
             "patterns": ["runs", "jumps", "repeated", "long-mixed"],
@@ -198,9 +198,11 @@
           "notation": {
             "passes": ["two-note", "three-note", "four-note", "five-note"],
             "preserveRhythm": false,
-            "preservePitchOrder": false,
+            "preservePitchOrder": true,
             "requirements": [
-              "Start at the lowest source octave position and follow the original key signature.",
+              "Use the first two, three, four, then five octave attacks in each selected hand and voice, in the order written.",
+              "Skip expansions longer than the source. Alternate the first pair twice and retrace the notes in the longer patterns.",
+              "Keep the original pitches, repeated positions, accidentals, and key signature.",
               "Use eighth-note full octaves and generate each affected hand separately."
             ]
           }
@@ -210,7 +212,7 @@
           "title": "Alternating Accent Octaves",
           "instructions": [
             "This exercise develops control of octave accents within a steady five-note pattern.",
-            "Keep the five-note pattern even, accenting the lowest and highest notes on beats one and three."
+            "Accent the first and fifth notes in pattern one, then the second and sixth in pattern two."
           ],
           "applicability": {
             "patterns": ["runs"],
@@ -222,9 +224,9 @@
             "preserveRhythm": false,
             "preservePitchOrder": false,
             "requirements": [
-              "Write two identical measures of eight eighth-note octaves using scale degrees 1-2-3-4-5-4-3-2.",
+              "Play the same eight eighth-note octaves in both patterns using scale degrees 1-2-3-4-5-4-3-2.",
               "Follow the original key signature and expand to five notes even when the source is shorter.",
-              "Generate each affected hand separately and accent event indexes zero and four in each measure."
+              "For each affected hand, accent notes one and five in the first pattern and notes two and six in the second."
             ]
           }
         },
